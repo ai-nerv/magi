@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "magi-cli"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "agent-client-protocol-schema",
  "anyhow",
@@ -920,6 +920,7 @@ dependencies = [
  "clap",
  "crossterm",
  "image",
+ "magi-gateway",
  "magi-host",
  "magi-ipc",
  "magi-journal",
@@ -939,15 +940,31 @@ dependencies = [
 
 [[package]]
 name = "magi-core"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "magi-model",
  "serde_json",
 ]
 
 [[package]]
+name = "magi-gateway"
+version = "0.8.6"
+dependencies = [
+ "base64 0.22.1",
+ "magi-host",
+ "magi-ipc",
+ "magi-model",
+ "magi-proto",
+ "rustix",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
 name = "magi-host"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "base64 0.22.1",
  "ciborium",
@@ -971,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "magi-ipc"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "ciborium",
  "magi-model",
@@ -986,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "magi-journal"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "magi-model",
  "magi-proto",
@@ -997,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "magi-lua"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "luna",
  "magi-model",
@@ -1012,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "magi-model"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -1020,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "magi-proto"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "ciborium",
  "magi-model",
@@ -1030,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "magi-testkit"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "magi-ipc",
  "magi-model",
@@ -1041,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "magi-tools"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "magi-ipc",
  "magi-model",
@@ -1055,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "magi-tui"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "magi-proto",
  "ratatui",

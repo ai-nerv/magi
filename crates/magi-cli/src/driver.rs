@@ -12,31 +12,34 @@ use magi_proto::{HarnessEvent, UiCommand};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
+
+/// How the TUI left the session it was viewing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Detached,
+    Stopped,
+}
 
 /// How long to wait before redialling a session that went away.
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 
-/// Run the UI until the user quits. `prompt` is the positional argument: `magi "…"` opens the UI
-/// with the question already asked.
+/// Run the UI as a pure client until the user detaches or stops the session.
 pub async fn run(
     socket: &Path,
     prompt: Option<String>,
     loaded: Option<crate::config::Loaded>,
     project: &str,
-    started: Option<(crate::melchior::Melchior, std::path::PathBuf)>,
     launch: Launch,
-) -> Result<()> {
+) -> Result<Exit> {
     // Before anything reads a setting: `colour`, `glyph` and `metric` each hold their table in a
     // `OnceLock` the first read fills with defaults, and `adopt` after that is a no-op.
     if let Some(loaded) = &loaded {
         crate::config::adopt_ui(loaded);
     }
     let mut app = App::new();
-    // A `--attach <id>` waits for that agent to show up in the roster, then points the screen at it.
-    app.attach_wanted = launch.attach;
     if let Some(loaded) = &loaded {
         app.about = crate::config::agents::descriptions(loaded);
         app.commands = loaded.config.commands.clone();
@@ -61,10 +64,19 @@ pub async fn run(
     if let Some(loaded) = &loaded {
         app.granted = crate::config::granted(loaded);
     }
-    // melchior names a session because it can see the namespace and magi cannot.
-    app.named = started
-        .as_ref()
-        .map_or_else(|| project.to_owned(), |(layer, _)| layer.named.clone());
+    if let Some(info) = &launch.info {
+        app.named = info
+            .named
+            .clone()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| info.project.clone());
+        app.siblings = [info.siblings[0], info.siblings[1], false];
+        if !info.commands.is_empty() {
+            app.commands = info.commands.clone();
+        }
+    } else {
+        app.named = project.to_owned();
+    }
     app.editor = magi_tui::Editor::with_history(crate::history::load());
     if let Some(loaded) = &loaded {
         // The snapshot carries only whether there is a model; the answer needs the catalog.
@@ -97,6 +109,7 @@ pub async fn run(
     let mut terminal_events = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(magi_tui::metric::frame_ms()));
     let mut agent_details = monitoring::Poller::new();
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
 
     let (event_tx, mut event_rx) = mpsc::channel::<HarnessEvent>(256);
     let (command_tx, command_rx) = mpsc::channel::<UiCommand>(32);
@@ -104,42 +117,39 @@ pub async fn run(
     // from "nothing can happen".
     let attached = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    // Read on a thread because it is a blocking pipe, and dropped with melchior when this returns.
-    let (heard_tx, mut heard) = mpsc::channel::<crate::melchior::Heard>(64);
-    let mut layer = started.map(|(layer, _at)| layer);
-    if let Some(reading) = layer.as_mut().and_then(crate::melchior::Melchior::hearing) {
-        std::thread::spawn(move || {
-            use std::io::BufRead;
-            // Already buffered, and handed over for that reason: the line that named this session
-            // was read through it, and whatever followed the newline is sitting in it.
-            for line in reading.lines().map_while(Result::ok) {
-                // A line this build cannot read is a newer melchior, not a reason to stop reading.
-                let Ok(said) = serde_json::from_str::<crate::melchior::Heard>(&line) else {
-                    continue;
-                };
-                if heard_tx.blocking_send(said).is_err() {
-                    return;
-                }
-            }
-        });
-    }
-
     // A watch, not a channel: somebody who pressed the arrow four times wants the fourth agent.
     let (target_tx, target_rx) = tokio::sync::watch::channel(socket.to_path_buf());
-    tokio::spawn(connection_loop(
+    tokio::spawn(connection_loop_with(
         socket.to_path_buf(),
         target_rx,
         event_tx,
         command_rx,
         app.cursor(),
         Arc::clone(&attached),
+        app.view_only,
     ));
-    // What melchior handed this session while the screen was somewhere else. See `crewing::ours`.
+
+    // Periodically refresh host metadata, peer roster, and sibling status from the live host.
+    let (meta_tx, mut meta_rx) = mpsc::channel::<(
+        magi_gateway::sessions::SessionInfo,
+        Vec<crate::melchior::Peer>,
+    )>(2);
+    let meta_target = target_tx.subscribe();
+    let meta_task = tokio::spawn(async move {
+        let mut poll = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            poll.tick().await;
+            let current = meta_target.borrow().clone();
+            if let Some(info) = magi_gateway::sessions::probe(&current).await {
+                let peers = crewing::peers_from_info(&info).await;
+                if meta_tx.send((info, peers)).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+
     let mut held: Vec<UiCommand> = Vec::new();
-    // Pending child/watched edges, held until this session is idle and on its own screen.
-    let mut pending_wake = crate::child::PendingWakes::default();
-    let mut last_wake: Option<Instant> = None;
-    // A lead's own prompts carry the size check, so whether to coordinate is decided at the task.
     let seat = crate::config::seat();
 
     let list_paths = |query: &str| {
@@ -178,6 +188,7 @@ pub async fn run(
     let mut told_room = None;
     let mut told_float: Option<(u16, u16)> = None;
     let mut told_block: Option<(u16, u16)> = None;
+    let exit;
     loop {
         // Read each pass rather than tracked here: the connection lives in another task.
         let attached_now = attached.load(Ordering::Relaxed);
@@ -245,6 +256,34 @@ pub async fn run(
         }
 
         tokio::select! {
+            _ = async {
+                match hangup.as_mut() {
+                    Some(sig) => { sig.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                exit = Exit::Detached;
+                break;
+            }
+            Some((info, peers)) = meta_rx.recv() => {
+                if app.attached.is_none() {
+                    app.named = info
+                        .named
+                        .clone()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| info.project.clone());
+                }
+                app.siblings = [
+                    info.siblings[0],
+                    info.siblings[1],
+                    casper_up.load(Ordering::Relaxed),
+                ];
+                if !info.commands.is_empty() {
+                    app.commands = info.commands;
+                }
+                app.reachable = peers;
+                dirty = true;
+            }
             Some(event) = event_rx.recv() => {
                 app.apply(event);
                 dirty = true;
@@ -377,11 +416,7 @@ pub async fn run(
                             }
                             Action::Submit(text) => {
                                 crate::history::remember(&text);
-                                // Beside the prompt, not appended to it: naming an instance tells the
-                                // model it is there and that a tool reaches it.
-                                let briefed = layer
-                                    .as_ref()
-                                    .map_or_else(String::new, |l| l.briefing(&text, project));
+                                let briefed = crate::melchior::briefing(&app.mind, &text, project);
                                 let aside = if app.attached.is_none() {
                                     seat.remind(briefed)
                                 } else {
@@ -397,7 +432,37 @@ pub async fn run(
                             }
                             Action::Command(text) => {
                                 match run_command(&text, &mut app) {
-                                    Control::Quit => break,
+                                    Control::Detach => {
+                                        exit = Exit::Detached;
+                                        break;
+                                    }
+                                    Control::Stop => {
+                                        if app.view_only {
+                                            app.refuse_view_only();
+                                        } else {
+                                            let target = target_tx.borrow().clone();
+                                            let _ = magi_gateway::sessions::stop(&target).await;
+                                            exit = Exit::Stopped;
+                                            break;
+                                        }
+                                    }
+                                    Control::Quit => {
+                                        if app.view_only {
+                                            exit = Exit::Detached;
+                                            break;
+                                        }
+                                        let target = target_tx.borrow().clone();
+                                        let others = magi_gateway::sessions::probe(&target)
+                                            .await
+                                            .is_some_and(|i| i.approvers > 1);
+                                        if others {
+                                            exit = Exit::Detached;
+                                        } else {
+                                            let _ = magi_gateway::sessions::stop(&target).await;
+                                            exit = Exit::Stopped;
+                                        }
+                                        break;
+                                    }
                                     Control::Send(command) => {
                                         direct(&mut app, &command_tx, command).await;
                                     }
@@ -472,20 +537,6 @@ pub async fn run(
                                 dirty = true;
                             }
                             Action::Chose(value) => {
-                                // Answered down the pipe, not over the socket, so it is taken first.
-                                if let Some(crate::app::Picking::Adoption { id }) =
-                                    app.picking.as_ref()
-                                {
-                                    let (id, accept) = (id.clone(), value == "yes");
-                                    // What was consented to is what was on the table then.
-                                    let lending = accept.then(|| app.lending());
-                                    app.picking = None;
-                                    if let Some(layer) = layer.as_mut() {
-                                        layer.answered(&id, accept, lending.as_deref());
-                                    }
-                                    dirty = true;
-                                    continue;
-                                }
                                 let Some(command) = app.chose(value) else {
                                     dirty = true;
                                     continue;
@@ -496,26 +547,18 @@ pub async fn run(
                             // Leaving a question is an answer: closing one without a word left the
                             // session blocked, which on screen is a hang.
                             Action::Dismissed => {
-                                match app.picking.take() {
-                                    Some(crate::app::Picking::Permission { id, .. }) => {
-                                        direct(
-                                            &mut app,
-                                            &command_tx,
-                                            UiCommand::Permit {
-                                                id,
-                                                decision: magi_proto::permit::Decision::Deny,
-                                            },
-                                        )
-                                        .await;
-                                    }
-                                    // Walking away is a no and has to be said: the asking session has
-                                    // been waiting since its call came back.
-                                    Some(crate::app::Picking::Adoption { id }) => {
-                                        if let Some(layer) = layer.as_mut() {
-                                            layer.answered(&id, false, None);
-                                        }
-                                    }
-                                    _ => {}
+                                if let Some(crate::app::Picking::Permission { id, .. }) =
+                                    app.picking.take()
+                                {
+                                    direct(
+                                        &mut app,
+                                        &command_tx,
+                                        UiCommand::Permit {
+                                            id,
+                                            decision: magi_proto::permit::Decision::Deny,
+                                        },
+                                    )
+                                    .await;
                                 }
                                 dirty = true;
                             }
@@ -613,140 +656,20 @@ pub async fn run(
                 app.poll_details();
                 app.poll_tools();
                 agent_details.pump(&mut app);
-                // Done on the frame rather than where the state changes: melchior and the socket both
-                // answer with whatever they were last told.
-                let mut ended = false;
-                while let Ok(said) = heard.try_recv() {
-                    match said {
-                        // Handed to the session, not drawn here: an entry the UI appended for itself
-                        // is one the model never sees. Kept while the screen is on a peer.
-                        crate::melchior::Heard::Message { who, sort, text } => {
-                            let arrived = app.received(&who, &sort, &text);
-                            ours(&app, &command_tx, &mut held, arrived).await;
-                            // An `attention` or `trouble` message is the one kind meant to reach a
-                            // session mid-turn: interrupt this one's own turn so it attends sooner.
-                            // Only while our own session is on screen: attached, the interrupt would
-                            // stop the agent we are driving instead.
-                            if app.attached.is_none()
-                                && app.is_busy()
-                                && crate::melchior::interrupts(&sort)
-                            {
-                                direct(&mut app, &command_tx, UiCommand::Interrupt).await;
-                            }
-                        }
-                        // Either shape. An older melchior says `names` and nothing else.
-                        crate::melchior::Heard::Around { agents, names } => {
-                            app.reachable = crate::melchior::peers(agents, names);
-                            // A `--attach <id>` points the screen at its target once that agent
-                            // appears on the roster with a screen to draw over, as a manual
-                            // `alt+.` onto it would.
-                            if let Some(id) = app.attach_wanted.clone()
-                                && let Some(them) = app
-                                    .reachable
-                                    .iter()
-                                    .find(|them| them.id == id && them.ui.is_some())
-                                    .cloned()
-                                && let Some(at) = them.ui.clone()
-                            {
-                                app.attach_to(Some(them));
-                                let _ = target_tx.send(at);
-                                app.attach_wanted = None;
-                            }
-                        }
-                        // A watched agent changed phase. A dim line so a coordinator sees a child
-                        // finish or hit trouble, and — for the edges that end a wait — an occasion
-                        // queued to wake this session once it is idle, the same turn a headless
-                        // `park` would run. The rest updates the panel silently.
-                        crate::melchior::Heard::Signal {
-                            from,
-                            kind,
-                            kin,
-                            cause,
-                        } => {
-                            if app.attached.is_none()
-                                && let Some(note) = signal_notice(&from, &kind, cause.as_deref())
-                            {
-                                app.show_notice(note);
-                            }
-                            pending_wake.observe(&kin, &kind, &from, cause.as_deref());
-                        }
-                        // The asking session is blocked on the answer, not on this turn.
-                        crate::melchior::Heard::Asked { id, who, why } => {
-                            app.asked_to_adopt(&id, &who, &why);
-                        }
-                        // Never into the transcript: permissions a model can read it can reason about.
-                        crate::melchior::Heard::Adopted { by, handover } => {
-                            let grants = handover
-                                .as_deref()
-                                .and_then(|said| serde_json::from_str(said).ok())
-                                .unwrap_or_default();
-                            ours(&app, &command_tx, &mut held, UiCommand::TakeGrants { grants })
-                                .await;
-                            app.notice_after_attach(format!(
-                                "`{by}` took this session on. It may now do what that session may."
-                            ));
-                        }
-                        crate::melchior::Heard::Stopped => ended = true,
-                        // Said once, at startup, and read there.
-                        crate::melchior::Heard::Listening { .. } => {}
-                    }
-                }
-                if ended {
-                    break;
-                }
-                // Counted rather than matched one for one: a sibling asking `status` wants to know
-                // whether it is still waiting.
                 if was_busy && !app.is_busy() {
                     app.answered();
                 }
                 was_busy = app.is_busy();
-                app.siblings = [
-                    layer
-                        .as_mut()
-                        .is_some_and(crate::melchior::Melchior::alive),
-                    crate::balthasar::alive(),
-                    casper_up.load(Ordering::Relaxed),
-                ];
-                if let Some(layer) = layer.as_mut() {
-                    let (phase, cause) = app.phase();
-                    layer.doing(
-                        app.is_busy(),
-                        app.elapsed().map_or(0, |since| since.as_secs()),
-                        Some(app.unanswered()),
-                        phase,
-                        cause.as_deref(),
-                        &app.spent(),
-                    );
-                }
-                // Take it up only into an idle session on its own screen, with no half-typed prompt
-                // and no question waiting, no faster than the cooldown — so a burst lands as one
-                // turn and never steps on the person at the keyboard.
-                let cooled = last_wake.is_none_or(|at| at.elapsed() >= crate::child::WAKE_COOLDOWN);
-                if !pending_wake.is_empty()
-                    && app.attached.is_none()
-                    && !app.is_busy()
-                    && !app.questioned()
-                    && app.editor.is_blank()
-                    && cooled
-                    && let Some(occasion) = pending_wake.take()
-                {
-                    last_wake = Some(Instant::now());
-                    let aside = layer
-                        .as_ref()
-                        .map_or_else(String::new, |l| l.briefing(&occasion, project));
-                    direct(
-                        &mut app,
-                        &command_tx,
-                        UiCommand::SubmitPrompt { text: occasion, aside, images: Vec::new() },
-                    )
-                    .await;
-                }
+                app.siblings[2] = casper_up.load(Ordering::Relaxed);
                 dirty = true;
             }
         }
     }
 
-    Ok(())
+    meta_task.abort();
+    drop(command_tx);
+    tokio::task::yield_now().await;
+    Ok(exit)
 }
 
 fn terminal_size() -> (u16, u16) {
@@ -777,12 +700,12 @@ pub(super) fn block_room() -> (u16, u16) {
 /// The socket to the session, and redialling one that dropped.
 mod connecting;
 mod monitoring;
-use connecting::connection_loop;
+use connecting::connection_loop_with;
 
 /// Which agent the screen is pointed at, and what may be sent to one that is not ours.
 mod crewing;
 pub use crewing::Launch;
-use crewing::{dial, direct, footer_data, ours, signal_notice, walk};
+use crewing::{dial, direct, footer_data, walk};
 
 /// The pointer, and which of two readers it belongs to.
 mod floating;

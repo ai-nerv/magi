@@ -4,7 +4,6 @@
 /// What a session knows about itself before it opens.
 pub struct Opening {
     pub loaded: Option<crate::config::Loaded>,
-    pub project: String,
     pub key: String,
     /// Named before melchior is started, because melchior publishes it and cannot be told later.
     pub socket: std::path::PathBuf,
@@ -76,7 +75,6 @@ impl Opening {
 
         Ok(Self {
             loaded,
-            project,
             key,
             socket,
             named,

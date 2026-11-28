@@ -331,3 +331,47 @@ Stable at surface 1:
 
 Not stable, and will change without the number moving: anything not named above, the exact wording
 of a description, and the contents of the shipped configuration.
+
+## 8. Unified sessions, detach/attach, and `magi serve`
+
+Every `magi` session runs as an independent headless host process — there is no split between TUI
+and headless sessions. The TUI (`magi`), `magi attach [id]`, `magi serve` (Web UI / Quickshell), and
+multiple concurrent UIs (up to 64 per session) all attach to the same live `.host` Unix socket:
+
+- `magi` — spawns a detached session host and attaches the TUI as a client.
+- `magi --headless` — starts the exact same session host without opening a TUI.
+- `magi sessions` (`magi ls`) — lists all live sessions on this machine.
+- `magi attach [id]` (`magi --attach <id>`) — attaches a TUI to an existing session (`--view-only`
+  for a read-only mirror that never counts as an approver).
+- `magi stop <id>` — gracefully stops a live session.
+- `magi fork --role <r> --profile <p> --cwd <dir> --worktree "<prompt>"` (and the `spawn` tool) —
+  starts a full subagent session with any configured profile (matching profile names activate
+  automatically), optional working directory or isolated git worktree, barrier-coalesced parent
+  wakeups, and labeled permission forwarding (`role/id: tool`, or local prompts whenever a UI is
+  attached directly to that subagent).
+- Inside the TUI:
+  - `:detach` / `:d` (or closing the terminal / `SIGHUP`) — disconnects the TUI while the session
+    keeps running.
+  - `:quit` / `:q` — detaches if another UI is attached (or `--view-only`); stops the session when
+    you are the last UI.
+  - `:stop` / `:kill` / `:qa` — stops the session for all UIs.
+
+Sessions default to `--on-unattended judge` (consult the configured second-model judge when no
+approving UI is attached, falling back to parking `PermissionAsked` in `Pending` until any UI
+attaches and answers). Pass `--on-unattended park` to always hold approvals for a UI, or
+`--on-unattended deny` to refuse immediately.
+
+Run `magi serve` to expose all live sessions to external UIs such as a Web UI, Quickshell
+(Wayland/QML), or scripts over two local transports simultaneously:
+
+- **HTTP/1.1 + WebSocket JSON** (`--bind 127.0.0.1:7780`, Bearer token auto-generated in
+  `$XDG_RUNTIME_DIR/magi/gateway.token` mode `0600`, `--allow-origin` for extra CORS origins):
+  - `GET /v1/health`
+  - `GET /v1/sessions`, `POST /v1/sessions`, `GET /v1/sessions/:id`, `DELETE /v1/sessions/:id`
+  - `POST /v1/sessions/:id/command`, `GET /v1/sessions/:id/files?q=...`, `GET /v1/sessions/:id/history`
+  - `WS /v1/sessions/:id/stream?from_cursor=0&watch=false&draws=false` (1:1 `UiCommand` ↔ `HarnessEvent` JSON)
+  - `WS /v1/events?deltas=false` (global multiplexed feed across all running sessions)
+- **Unix socket NDJSON** (`--unix $XDG_RUNTIME_DIR/magi/gateway.sock`, `SO_PEERCRED` same-user auth):
+  - Line-delimited JSON commands (`{"req":1,"command":"..."}`): `ping`, `list_sessions`, `inspect`,
+    `spawn_session`, `stop_session`, `send` (`body: <UiCommand>`), `subscribe_all`, and bidirectional
+    `attach`.

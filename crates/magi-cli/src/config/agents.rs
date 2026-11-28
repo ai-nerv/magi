@@ -25,6 +25,7 @@ pub const MAIN: &str = "main";
 pub struct Role {
     pub name: String,
     pub description: Option<String>,
+    pub profile: Option<String>,
     pub prompt: Option<String>,
     pub model: Option<String>,
     pub thinking: Option<String>,
@@ -67,6 +68,7 @@ pub fn all(loaded: &Loaded) -> Vec<Role> {
             Some(Role {
                 name: name.clone(),
                 description: text(held, "description"),
+                profile: text(held, "profile"),
                 prompt: super::profiles::parse_prompt(name, held.get("prompt")),
                 model,
                 thinking,
@@ -124,6 +126,27 @@ pub fn kinds(loaded: &Loaded) -> Vec<magi_tools::builtin::Kind> {
             delegate: role.delegate,
         })
         .collect()
+}
+
+/// Append configured session profiles as spawnable kinds so subagents can use any profile directly.
+pub fn append_profile_kinds(
+    kinds: &mut Vec<magi_tools::builtin::Kind>,
+    profiles: &[magi_host::profiles::Profile],
+) {
+    for profile in profiles {
+        if profile.name == MAIN || kinds.iter().any(|k| k.name == profile.name) {
+            continue;
+        }
+        kinds.push(magi_tools::builtin::Kind {
+            name: profile.name.clone(),
+            description: profile
+                .description
+                .clone()
+                .unwrap_or_else(|| format!("Run with the `{}` profile.", profile.name)),
+            delegate: profile.effective_tool_filter().allows("spawn"),
+        });
+    }
+    kinds.sort_by(|a, b| a.name.cmp(&b.name));
 }
 
 /// What each role is for, by name, for the agents view.
@@ -189,5 +212,35 @@ mod tests {
     #[test]
     fn no_table_is_no_roles() {
         assert!(all(&loaded(r#"magi.model = "x""#)).is_empty());
+    }
+
+    #[test]
+    fn profiles_become_spawnable_subagent_kinds_without_overwriting_roles() {
+        let mut list = kinds(&loaded(TWO));
+        let profiles = vec![
+            magi_host::profiles::Profile {
+                name: "explorer".into(),
+                description: Some("Read-only codebase scout".into()),
+                tools: magi_tools::ToolFilter::All.without("spawn"),
+                ..Default::default()
+            },
+            magi_host::profiles::Profile {
+                name: "reviewer".into(),
+                description: Some("Should not overwrite magi.agents.reviewer".into()),
+                ..Default::default()
+            },
+        ];
+        append_profile_kinds(&mut list, &profiles);
+        let explorer = list
+            .iter()
+            .find(|k| k.name == "explorer")
+            .expect("explorer");
+        assert_eq!(explorer.description, "Read-only codebase scout");
+        assert!(!explorer.delegate, "read-only profile cannot spawn");
+        let reviewer = list
+            .iter()
+            .find(|k| k.name == "reviewer")
+            .expect("reviewer");
+        assert_eq!(reviewer.description, "reads a change");
     }
 }

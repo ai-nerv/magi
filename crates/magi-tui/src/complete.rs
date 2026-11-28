@@ -95,11 +95,16 @@ pub fn commands() -> Vec<Candidate> {
             ":permission",
             "who is asked about what no rule allows, and on what terms",
         ),
-        (":quit", "exit magi, and :q for the same"),
         (
-            ":quitall",
-            "exit, taking anything this session started — :qa for the same",
+            ":detach",
+            "detach this UI and leave the session running (:d)",
         ),
+        (
+            ":quit",
+            "close this UI; stops the session if no other UI is attached (:q)",
+        ),
+        (":stop", "stop the current session for all UIs (:kill, :qa)"),
+        (":quitall", "stop the current session and exit (:qa)"),
         (
             ":memory",
             "balthasar: what it holds, what it is telling this model, and what it rests on",

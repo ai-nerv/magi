@@ -124,17 +124,7 @@ pub(super) async fn connection(stream: UnixStream, served: Served) -> Result<(),
         }
         // Read-only, and less than a watcher's attach would show.
         UiCommand::Inspect => {
-            let details = session.lock().await.details(pending.counts());
-            #[derive(serde::Serialize)]
-            struct Inspected<T> {
-                #[serde(flatten)]
-                details: T,
-                events: crate::events::collection::runtime::Status,
-            }
-            let details = Inspected {
-                details,
-                events: crate::events::collection::runtime::status(),
-            };
+            let details = crate::meta::inspect(&session, models, pending).await;
             tokio::time::timeout(writing, writer.write(&details))
                 .await
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
@@ -156,9 +146,8 @@ pub(super) async fn connection(stream: UnixStream, served: Served) -> Result<(),
         _ => return Ok(()),
     };
     let mut writer = crate::sending::Screen::within(writer, writing);
-    // Whether anybody here can draw rows a tool asks for. Held for the life of the connection, so
-    // a UI that goes away takes its screen with it.
     let _drawing = crate::holder::Drawing::attach(&person.surfaces, draws);
+    let _approving = crate::asking::Approving::attach(pending, controls);
 
     // Subscribe before reading state, so an entry committed between the two is not lost in the gap.
     let (snapshot, profile_event, status_event, backlog, mut live) = {
@@ -351,8 +340,11 @@ pub(super) async fn connection(stream: UnixStream, served: Served) -> Result<(),
                     // To the screen that asked, not every screen: a view of notes is one person's.
                     Some(UiCommand::Memory { verb, arg }) => {
                         let _boundary = worker.read().await;
-                        // The float's reads and the notes' are two shapes, not one with a flag.
-                        if matches!(verb.as_str(), "recall" | "sessions" | "why") {
+                        if crate::meta::handles(&verb) {
+                            writer
+                                .write(&crate::meta::answer(&verb, &arg, &session, models, pending).await)
+                                .await?;
+                        } else if matches!(verb.as_str(), "recall" | "sessions" | "why") {
                             writer
                                 .write(&crate::knowing::held(scribe, &verb, &arg).await)
                                 .await?;

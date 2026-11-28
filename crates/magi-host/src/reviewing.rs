@@ -9,8 +9,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
+#[cfg(test)]
 pub(crate) fn forward(
     socket: &Path,
+    tool: &str,
+    action: &Action,
+    stopped: &(dyn Fn() -> bool + Send + Sync),
+) -> Decision {
+    forward_labeled(socket, None, tool, action, stopped)
+}
+
+pub(crate) fn forward_labeled(
+    socket: &Path,
+    label: Option<&str>,
     tool: &str,
     action: &Action,
     stopped: &(dyn Fn() -> bool + Send + Sync),
@@ -24,8 +35,13 @@ pub(crate) fn forward(
         }
         stream.set_read_timeout(Some(std::time::Duration::from_secs(305)))?;
         stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
+        let display_tool = if tool.contains(": ") {
+            tool.to_owned()
+        } else {
+            format!("{}: {tool}", label.unwrap_or("subagent"))
+        };
         blocking::FrameWriter::new(&stream).write_blocking(&UiCommand::Review {
-            tool: format!("subagent: {tool}"),
+            tool: display_tool,
             action: action.clone(),
             key: magi_ipc::read_key(socket),
         })?;
@@ -366,5 +382,43 @@ mod tests {
         );
         assert!(began.elapsed() < std::time::Duration::from_secs(2));
         parent.join().expect("join");
+    }
+
+    #[tokio::test]
+    async fn labeled_subagent_forward_carries_role_and_id_and_local_takeover_asks_locally() {
+        use magi_tools::approve::Approver;
+        let (dir, host) = parent("labeled", Catalog::empty()).await;
+        let socket = dir.join("s");
+        let (mut reader, mut writer) = attached(&socket).await;
+
+        let asker = crate::asking::Asker::new(
+            std::sync::Arc::new(crate::asking::Pending::new()),
+            Box::new(|_| panic!("unattached child forwards to parent")),
+            Box::new(|| Cursor::ZERO),
+            Box::new(|| false),
+        )
+        .prefer_local(true)
+        .labeled(Some("explorer/iota-mu".into()))
+        .forwarded(Some(socket));
+
+        let asking = tokio::task::spawn_blocking(move || asker.ask("read", &read()));
+        let event: HarnessEvent =
+            tokio::time::timeout(std::time::Duration::from_secs(2), reader.read())
+                .await
+                .expect("prompt timeout")
+                .expect("prompt");
+        let HarnessEvent::PermissionAsked { id, tool, .. } = event else {
+            panic!("permission prompt")
+        };
+        assert_eq!(tool, "explorer/iota-mu: read");
+        writer
+            .write(&UiCommand::Permit {
+                id,
+                decision: Decision::Deny,
+            })
+            .await
+            .expect("answer");
+        assert_eq!(asking.await.expect("join"), Decision::Deny);
+        host.abort();
     }
 }

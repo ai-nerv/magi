@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 mod ending;
+mod wakes;
+#[cfg(test)]
+use wakes::wake_prompt;
+use wakes::{PendingWakes, WAKE_COOLDOWN, active_count, waiting_on};
 
 /// How often the parent is looked for — a corpse check rather than a heartbeat.
 const LOOK: Duration = Duration::from_secs(1);
@@ -26,6 +30,7 @@ const FROM_END: Cursor = Cursor(u64::MAX);
 
 /// Serve this session until somebody stops it or the session that forked it goes. `parent` is the
 /// pid on `--tied`, `None` for a root; dropping `started` tells melchior the session is over.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     socket: &Path,
     prompt: Option<String>,
@@ -34,10 +39,16 @@ pub async fn run(
     phase: watch::Receiver<AgentStatus>,
     spent: watch::Receiver<Vec<(String, magi_proto::Usage)>>,
     owned: bool,
+    detached: bool,
 ) -> Result<()> {
     let mut layer = started.map(|(layer, _at)| layer);
+    magi_host::set_siblings(
+        layer.as_mut().is_some_and(crate::melchior::Melchior::alive),
+        crate::balthasar::alive(),
+    );
     // Said once, because a session with no terminal has no other way to say what it is called.
     if !owned
+        && !detached
         && let Some(named) = layer.as_ref().map(|layer| layer.named.as_str())
         && !named.is_empty()
     {
@@ -53,7 +64,7 @@ pub async fn run(
             eprintln!("magi: this session could not be given its prompt: {why}");
         }
     }
-    park(socket, &mut layer, parent, phase, spent, owned).await?;
+    park(socket, &mut layer, parent, phase, spent, owned, detached).await?;
     Ok(())
 }
 
@@ -107,6 +118,7 @@ async fn park(
     mut phase: watch::Receiver<AgentStatus>,
     spent: watch::Receiver<Vec<(String, magi_proto::Usage)>>,
     owned: bool,
+    detached: bool,
 ) -> Result<()> {
     let mut heard = layer
         .as_mut()
@@ -121,7 +133,7 @@ async fn park(
     let mut arrivals: Vec<UiCommand> = Vec::new();
     let watching = parent.map(|pid| (pid, started_at(pid)));
     let mut looking = watching.as_ref().map(|_| tokio::time::interval(LOOK));
-    let mut ended = match ending::signal() {
+    let mut ended = match ending::signal(detached) {
         Ok(ended) => ended,
         Err(why) if owned => return Err(why.into()),
         Err(_) => Box::pin(std::future::pending()),
@@ -147,6 +159,8 @@ async fn park(
     // Each watched child's last phase, so a coordinator gone quiet knows whether it still waits.
     let mut children: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
+    let (adoption_tx, mut adoption_rx) =
+        tokio::sync::mpsc::channel::<(String, bool, Vec<magi_proto::permit::Grant>)>(8);
     let status = phase.borrow().clone();
     let (mut phase_now, working_for) = derive(&status, &mut has_worked, &mut working_since);
     announce(
@@ -163,6 +177,11 @@ async fn park(
             break;
         }
         tokio::select! {
+            Some((id, accept, grants)) = adoption_rx.recv() => {
+                if let Some(layer) = layer.as_mut() {
+                    layer.answered(&id, accept, accept.then_some(grants.as_slice()));
+                }
+            }
             said = next(&mut heard) => match said {
                 Some(crate::melchior::Heard::Stopped) => break,
                 // The pipe closed: melchior is gone, so nothing can reach this session or end it.
@@ -173,9 +192,10 @@ async fn park(
                     pending_wake.observe(&kin, &kind, &from, cause.as_deref());
                     if kin == "child" {
                         children.insert(from.clone(), kind.clone());
+                        magi_host::set_children_active(active_count(&children));
                         announce(layer, phase_now, working_since.map_or(0, |t| t.elapsed().as_secs()), &children, &pending_wake, &spent);
                     }
-                    flush_wake(socket, phase_now, &mut pending_wake, &mut last_wake).await;
+                    flush_wake(socket, phase_now, &children, &mut pending_wake, &mut last_wake).await;
                 }
                 // Another instance said something: passed to the host as a screen would, once this
                 // session is idle, so `question`, `answer` and `handoff` start a turn here too.
@@ -187,6 +207,29 @@ async fn park(
                     let kin = crate::app::relation(&who, &named);
                     arrivals.push(UiCommand::Arrived { who, kin, sort, text });
                     hand_over(socket, phase_now, &mut arrivals).await;
+                }
+                Some(crate::melchior::Heard::Around { agents, names }) => {
+                    let peers = crate::melchior::peers(agents, names);
+                    let encoded = peers
+                        .into_iter()
+                        .filter_map(|p| serde_json::to_value(p).ok())
+                        .collect();
+                    magi_host::set_peers(encoded);
+                }
+                Some(crate::melchior::Heard::Adopted { by, handover }) => {
+                    magi_model::noted!("adopted by {by}");
+                    let grants = handover
+                        .as_deref()
+                        .and_then(|said| serde_json::from_str(said).ok())
+                        .unwrap_or_default();
+                    tell(socket, UiCommand::TakeGrants { grants }).await;
+                }
+                Some(crate::melchior::Heard::Asked { id, who, why }) => {
+                    let tx = adoption_tx.clone();
+                    tokio::spawn(async move {
+                        let (accept, grants) = magi_host::ask_adoption(&who, &why).await;
+                        let _ = tx.send((id, accept, grants)).await;
+                    });
                 }
                 Some(_) => {}
             },
@@ -202,15 +245,19 @@ async fn park(
                 phase_now = next;
                 announce(layer, next, working_for, &children, &pending_wake, &spent);
                 hand_over(socket, phase_now, &mut arrivals).await;
-                flush_wake(socket, phase_now, &mut pending_wake, &mut last_wake).await;
+                flush_wake(socket, phase_now, &children, &mut pending_wake, &mut last_wake).await;
             }
             // Keeps the working timer moving, and catches a wake deferred by the cooldown.
             _ = beat.tick() => {
+                magi_host::set_siblings(
+                    layer.as_mut().is_some_and(crate::melchior::Melchior::alive),
+                    crate::balthasar::alive(),
+                );
                 if let Some(since) = working_since {
                     announce(layer, Phase::Working, since.elapsed().as_secs(), &children, &pending_wake, &spent);
                 }
                 hand_over(socket, phase_now, &mut arrivals).await;
-                flush_wake(socket, phase_now, &mut pending_wake, &mut last_wake).await;
+                flush_wake(socket, phase_now, &children, &mut pending_wake, &mut last_wake).await;
             }
             () = tick(&mut looking) => {
                 if let Some((pid, since)) = &watching
@@ -228,98 +275,21 @@ async fn park(
     Ok(())
 }
 
-/// The occasion to wake this session on, or `None` for a signal it should only observe. A child or
-/// a watched agent finishing or hitting trouble is what a coordinator resumes for; a parent's edge,
-/// and a mere start or working tick, are not.
-pub(crate) fn wake_prompt(
-    kin: &str,
-    kind: &str,
-    from: &str,
-    cause: Option<&str>,
-) -> Option<String> {
-    if kin != "child" && kin != "watched" {
-        return None;
-    }
-    let whose = if kin == "child" {
-        "A subagent you started"
-    } else {
-        "An agent you are watching"
-    };
-    match kind {
-        "finished" => Some(format!(
-            "{whose}, `{from}`, reported a finished turn. Check its CURRENT phase with `agent` \
-             verb `status`, `who: \"{from}\"`, or `crew`: it may have resumed since this signal. \
-             If it is working or waiting, keep waiting; a report alone is not completion. Read \
-             the report bodies delivered into this conversation; if one is missing, use `agent` \
-             verb `report`, who that child. Use `inbox` for other notes. If the task you were \
-             given has a next step that was waiting on this, take it now. Otherwise, if everyone you \
-             were waiting on is done, check the combined result yourself (build it, run its tests), \
-             then write a short summary and stop; if not, keep waiting. Report \
-             only what your subagents actually sent — in your inbox now, or read earlier in this \
-             conversation — and if one sent nothing, say so rather than inventing, recalling, or \
-             guessing its findings. Do nothing your task did not ask for, and change no roles."
-        )),
-        "lost" => Some(format!(
-            "{whose}, `{from}`, is gone: it ended without finishing, and will send nothing more. \
-             Do not wait on it. Read its report if it handed one in (`agent`, verb `report`), then \
-             either do its part yourself, start another, or say plainly that the part is missing. \
-             Do not invent what it would have found."
-        )),
-        "blocked" => Some(format!(
-            "{whose}, `{from}`, is blocked{}. Say in one line what should happen next. Do not spawn \
-             new agents or change roles.",
-            cause.map(|why| format!(": {why}")).unwrap_or_default()
-        )),
-        _ => None,
-    }
-}
-
-/// The least time between wakes: a burst of finishes coalesces into one turn, and two agents that
-/// watch each other cannot spin faster than this.
-pub(crate) const WAKE_COOLDOWN: Duration = Duration::from_secs(2);
-
-/// Pending wake occasions by agent; a newer non-terminal phase removes that agent's occasion.
-#[derive(Default)]
-pub(crate) struct PendingWakes(std::collections::BTreeMap<String, String>);
-
-impl PendingWakes {
-    pub(crate) fn observe(&mut self, kin: &str, kind: &str, from: &str, cause: Option<&str>) {
-        if let Some(occasion) = wake_prompt(kin, kind, from, cause) {
-            self.0.insert(from.to_owned(), occasion);
-        } else if matches!(kin, "child" | "watched")
-            && matches!(kind, "starting" | "working" | "waiting" | "idle")
-        {
-            self.0.remove(from);
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub(crate) fn take(&mut self) -> Option<String> {
-        let occasion = self.0.pop_last().map(|(_, occasion)| occasion);
-        self.0.clear();
-        occasion
-    }
-}
-
-/// Take up the queued occasion, if there is one and it is time: only while idle (one turn at a
-/// time) and not within [`WAKE_COOLDOWN`] of the last wake. Called from every arm that could make
-/// a wake due, so a deferred one lands on the next beat rather than being lost.
+/// Take up the queued occasions when idle, off cooldown, and ready (barrier satisfied or urgent).
 async fn flush_wake(
     socket: &Path,
     phase_now: Phase,
+    children: &std::collections::BTreeMap<String, String>,
     pending_wake: &mut PendingWakes,
     last_wake: &mut Option<Instant>,
 ) {
-    if phase_now == Phase::Working || pending_wake.is_empty() {
+    if phase_now == Phase::Working || !pending_wake.ready(children) {
         return;
     }
     if last_wake.is_some_and(|at| at.elapsed() < WAKE_COOLDOWN) {
         return;
     }
-    if let Some(occasion) = pending_wake.take() {
+    if let Some(occasion) = pending_wake.take_combined(children) {
         *last_wake = Some(Instant::now());
         wake(socket, &occasion).await;
     }
@@ -436,15 +406,6 @@ fn announced(
         },
         _ => (base, None),
     }
-}
-
-/// How many watched children have not reached an end, as a cause line, or `None` when all are done.
-fn waiting_on(children: &std::collections::BTreeMap<String, String>) -> Option<String> {
-    let live = children
-        .values()
-        .filter(|phase| !matches!(phase.as_str(), "finished" | "gone" | "blocked"))
-        .count();
-    (live > 0).then(|| format!("{live} subagent{}", if live == 1 { "" } else { "s" }))
 }
 
 /// Tell melchior what this session is doing. `waiting` is `None`: a parked child does not track its
@@ -653,6 +614,7 @@ mod tests {
                 watch::channel(AgentStatus::Idle).1,
                 watch::channel(Vec::new()).1,
                 false,
+                false,
             ),
         )
         .await;
@@ -678,6 +640,7 @@ mod tests {
                 Some(pid),
                 watch::channel(AgentStatus::Idle).1,
                 watch::channel(Vec::new()).1,
+                false,
                 false,
             ),
         )

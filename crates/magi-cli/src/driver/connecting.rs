@@ -10,21 +10,34 @@ use tokio::sync::{mpsc, watch};
 use super::RECONNECT_DELAY;
 use super::editing::{debug_log, inner};
 
-/// Keep a connection to whichever session the screen is pointed at, redialling when it drops. A dead
-/// session is the detach case, not an error; `own` is what separates a peer's socket from ours.
+/// Keep a connection to whichever session the screen is pointed at, redialling when it drops.
+#[cfg(test)]
 pub(super) async fn connection_loop(
+    own: std::path::PathBuf,
+    target: watch::Receiver<std::path::PathBuf>,
+    events: mpsc::Sender<HarnessEvent>,
+    commands: mpsc::Receiver<UiCommand>,
+    from_cursor: Cursor,
+    attached: Arc<std::sync::atomic::AtomicBool>,
+) {
+    connection_loop_with(own, target, events, commands, from_cursor, attached, false).await;
+}
+
+/// Same as [`connection_loop`], honoring `view_only` by withholding the controller key and screen.
+pub(super) async fn connection_loop_with(
     own: std::path::PathBuf,
     mut target: watch::Receiver<std::path::PathBuf>,
     events: mpsc::Sender<HarnessEvent>,
     mut commands: mpsc::Receiver<UiCommand>,
     mut from_cursor: Cursor,
     attached: Arc<std::sync::atomic::AtomicBool>,
+    view_only: bool,
 ) {
     loop {
         attached.store(false, Ordering::Relaxed);
         let socket = target.borrow_and_update().clone();
-        // Only ever our own: two UIs drawing one session is a tool given rows in the wrong terminal.
-        let draws = socket == own;
+        // Only ever our own non-view-only seat draws surfaces into this terminal.
+        let draws = !view_only && socket == own;
         let Ok(stream) = magi_ipc::connect(&socket).await else {
             debug_log(format_args!("connect failed"));
             // Waited out rather than restarted: the session is a task in this process. A peer's
@@ -59,7 +72,11 @@ pub(super) async fn connection_loop(
         let mut reader = FrameReader::new(read_half);
         let mut writer = FrameWriter::new(write_half);
 
-        let key = magi_ipc::read_key(&socket);
+        let key = if view_only {
+            None
+        } else {
+            magi_ipc::read_key(&socket)
+        };
         let attach = if from_cursor == Cursor::ZERO {
             UiCommand::AttachLatest { draws, key }
         } else {
@@ -116,7 +133,11 @@ pub(super) async fn connection_loop(
         loop {
             tokio::select! {
                 command = async { if let Some(command) = queued.pop_front() { Some(command) } else { commands.recv().await } } => {
-                    let Some(command) = command else { return };
+                    let Some(command) = command else {
+                        let _ = writer.write(&UiCommand::Detach).await;
+                        reading.abort();
+                        return;
+                    };
                     if let UiCommand::Authenticate { request, .. } = &command { authentication = Some(*request); }
                     // A peer draws nothing in this terminal, so its geometry never goes to one;
                     // everything else does, since attaching is driving.

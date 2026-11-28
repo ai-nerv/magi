@@ -7,7 +7,7 @@ use magi_tui::footer::FooterData;
 
 /// Session-launch options for [`super::run`].
 pub struct Launch {
-    pub attach: Option<String>,
+    pub info: Option<magi_gateway::sessions::SessionInfo>,
     pub view_only: bool,
     pub profile: Option<String>,
 }
@@ -98,6 +98,7 @@ pub(super) async fn dial(
 
 /// Keep a command for this session until the screen is back on it. Sent while the screen is
 /// elsewhere it would land on a peer; dropped it would lose a sibling's message unread.
+#[cfg(test)]
 pub(super) async fn ours(
     app: &App,
     to: &mpsc::Sender<UiCommand>,
@@ -154,18 +155,47 @@ pub(super) fn footer_data(app: &App) -> FooterData {
     }
 }
 
-/// The line, if any, a watched agent's phase change is worth putting in front of a person. Only the
-/// edges that end a wait — `finished`, `blocked` and `lost` — the rest is left to the panel.
-pub(super) fn signal_notice(from: &str, kind: &str, cause: Option<&str>) -> Option<String> {
-    match kind {
-        "finished" => Some(format!("`{from}` finished.")),
-        "lost" => Some(format!("`{from}` is gone without finishing.")),
-        "blocked" => Some(match cause {
-            Some(why) => format!("`{from}` is blocked: {why}"),
-            None => format!("`{from}` is blocked."),
-        }),
-        _ => None,
+/// Parse `SessionInfo.peers` JSON into `melchior::Peer` entries, falling back to live `.host`
+/// sockets in the same project when melchior is absent.
+pub(super) async fn peers_from_info(
+    info: &magi_gateway::sessions::SessionInfo,
+) -> Vec<crate::melchior::Peer> {
+    let parsed: Vec<crate::melchior::Peer> = info
+        .peers
+        .iter()
+        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+        .collect();
+    if !parsed.is_empty() {
+        return parsed;
     }
+    let root = magi_ipc::runtime_base("magi");
+    magi_gateway::sessions::discover(&root)
+        .await
+        .into_iter()
+        .filter(|s| s.project == info.project)
+        .map(|s| crate::melchior::Peer {
+            id: s
+                .named
+                .as_deref()
+                .and_then(|n| n.rsplit('/').next())
+                .unwrap_or(&s.id)
+                .to_owned(),
+            role: s
+                .named
+                .as_deref()
+                .and_then(|n| n.split('/').nth(1))
+                .unwrap_or("session")
+                .to_owned(),
+            ui: Some(std::path::PathBuf::from(&s.socket)),
+            busy: !matches!(s.status, magi_proto::AgentStatus::Idle),
+            phase: Some(match s.status {
+                magi_proto::AgentStatus::Idle => "idle".to_owned(),
+                magi_proto::AgentStatus::Working { .. } => "working".to_owned(),
+                magi_proto::AgentStatus::Retrying { .. } => "retrying".to_owned(),
+            }),
+            ..Default::default()
+        })
+        .collect()
 }
 
 #[cfg(test)]

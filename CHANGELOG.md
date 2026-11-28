@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.6] - 2026-11-28
+
+### <!-- 0 -->⛰️  Features
+
+- Improve subagent coordination
+- Unify headless and TUI sessions
+- Add headless magi serve gateway
+
 ## [0.8.5] - 2026-11-27
 
 ### <!-- 0 -->⛰️  Features

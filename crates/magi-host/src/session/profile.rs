@@ -25,6 +25,16 @@ impl Session {
     }
 
     #[must_use]
+    pub fn profiles(&self) -> &[(String, String)] {
+        &self.profiles
+    }
+
+    #[must_use]
+    pub fn plugin_status(&self) -> Option<&str> {
+        self.plugin_status.as_deref()
+    }
+
+    #[must_use]
     pub fn profile_event(&self) -> Option<HarnessEvent> {
         (!self.profiles.is_empty() || self.profile.is_some()).then(|| {
             HarnessEvent::ProfileChanged {

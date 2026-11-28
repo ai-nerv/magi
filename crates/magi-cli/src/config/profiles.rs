@@ -15,6 +15,21 @@ use std::path::{Path, PathBuf};
 
 const PROMPT_FILE_MOST: u64 = 64 * 1024;
 
+/// Narrow `grants` against the parent's `MAGI_GRANTS` when running as a child session.
+pub(super) fn scoped_grants(
+    grants: &[magi_proto::permit::Grant],
+    is_child: bool,
+) -> Vec<magi_proto::permit::Grant> {
+    if !is_child {
+        return grants.to_vec();
+    }
+    let parent: Vec<magi_proto::permit::Grant> = std::env::var(magi_tools::builtin::GRANTS)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    magi_proto::permit::narrow(grants, &parent)
+}
+
 /// Optional default profile named by `magi.default_profile`.
 #[must_use]
 pub fn default_name(loaded: &Loaded) -> Option<String> {
