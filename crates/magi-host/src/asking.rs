@@ -216,6 +216,8 @@ pub struct Asker {
     cursor: Box<dyn Fn() -> Cursor + Send + Sync>,
     attached: Box<dyn Fn() -> bool + Send + Sync>,
     park_unattended: bool,
+    local_first: bool,
+    label: Option<String>,
     next: std::sync::atomic::AtomicU64,
     parent: Option<std::path::PathBuf>,
     stopped: Box<dyn Fn() -> bool + Send + Sync>,
@@ -226,6 +228,7 @@ impl Asker {
         session: Arc<tokio::sync::Mutex<crate::session::Session>>,
         pending: Arc<Pending>,
         parent: Option<std::path::PathBuf>,
+        label: Option<String>,
         park_unattended: bool,
     ) -> Self {
         let events = session.lock().await.publisher();
@@ -239,6 +242,8 @@ impl Asker {
             Box::new(move || watched.has_approver()),
         )
         .parking(park_unattended)
+        .prefer_local(true)
+        .labeled(label)
         .forwarded(parent)
         .cancellable(Box::new(move || {
             session
@@ -261,6 +266,8 @@ impl Asker {
             cursor,
             attached,
             park_unattended: false,
+            local_first: false,
+            label: None,
             next: std::sync::atomic::AtomicU64::new(0),
             parent: None,
             stopped: Box::new(|| false),
@@ -270,6 +277,18 @@ impl Asker {
     #[must_use]
     pub fn parking(mut self, park: bool) -> Self {
         self.park_unattended = park;
+        self
+    }
+
+    #[must_use]
+    pub fn prefer_local(mut self, local: bool) -> Self {
+        self.local_first = local;
+        self
+    }
+
+    #[must_use]
+    pub fn labeled(mut self, label: Option<String>) -> Self {
+        self.label = label.filter(|s| !s.trim().is_empty());
         self
     }
 
@@ -365,9 +384,18 @@ impl magi_tools::approve::Approver for Asker {
             observing::Trace::new().finish(crate::events::PermissionOutcome::Cancelled);
             return Decision::Deny;
         }
+        if self.local_first && (self.attached)() {
+            return self.local(tool, action, advice, PATIENCE);
+        }
         if let Some(socket) = self.parent.as_deref() {
             let _waiting = Forwarding::new(&self.pending);
-            return super::reviewing::forward(socket, tool, action, &|| self.halted());
+            return super::reviewing::forward_labeled(
+                socket,
+                self.label.as_deref(),
+                tool,
+                action,
+                &|| self.halted(),
+            );
         }
         self.local(tool, action, advice, PATIENCE)
     }

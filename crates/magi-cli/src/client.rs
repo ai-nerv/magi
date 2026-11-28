@@ -194,7 +194,7 @@ pub async fn resolve_target(
     bail!("{}", lines.join("\n"));
 }
 
-/// Print all live sessions on this machine.
+/// Print all live sessions on this machine as a parent -> subagent tree.
 pub async fn list_sessions(how: crate::verbs::As) -> Result<()> {
     let root = magi_ipc::runtime_base("magi");
     let list = sessions::discover(&root).await;
@@ -207,19 +207,55 @@ pub async fn list_sessions(how: crate::verbs::As) -> Result<()> {
         println!("no live sessions");
         return Ok(());
     }
-    for s in list {
-        let model = s.model.as_ref().map_or("-", |m| m.name.as_str());
-        let label = s.named.as_deref().unwrap_or(&s.project);
-        println!(
-            "{}  {:8}  ui={}  {}  {}  {}",
-            s.id,
-            status_label(&s.status),
-            s.approvers,
-            label,
-            model,
-            s.cwd
-        );
+    let short_id = |s: &SessionInfo| -> String {
+        s.named
+            .as_deref()
+            .and_then(|n| n.rsplit('/').next())
+            .unwrap_or(&s.id)
+            .to_owned()
+    };
+    let known: std::collections::HashSet<String> = list.iter().map(short_id).collect();
+    let mut by_parent: std::collections::BTreeMap<Option<String>, Vec<&SessionInfo>> =
+        std::collections::BTreeMap::new();
+    for s in &list {
+        let key = s.parent.clone().filter(|p| known.contains(p));
+        by_parent.entry(key).or_default().push(s);
     }
+    fn print_tree(
+        parent: Option<&str>,
+        depth: usize,
+        by_parent: &std::collections::BTreeMap<Option<String>, Vec<&SessionInfo>>,
+        short_id: &impl Fn(&SessionInfo) -> String,
+    ) {
+        let Some(nodes) = by_parent.get(&parent.map(ToOwned::to_owned)) else {
+            return;
+        };
+        for s in nodes {
+            let indent = if depth == 0 {
+                String::new()
+            } else {
+                format!("{}└─ ", "  ".repeat(depth - 1))
+            };
+            let model = s.model.as_ref().map_or("-", |m| m.name.as_str());
+            let label = s.named.as_deref().unwrap_or(&s.project);
+            let profile = s
+                .profile
+                .as_deref()
+                .map(|p| format!(" [{p}]"))
+                .unwrap_or_default();
+            println!(
+                "{indent}{}  {:8}  ui={}  {}{profile}  {}  {}",
+                s.id,
+                status_label(&s.status),
+                s.approvers,
+                label,
+                model,
+                s.cwd
+            );
+            print_tree(Some(&short_id(s)), depth + 1, by_parent, short_id);
+        }
+    }
+    print_tree(None, 0, &by_parent, &short_id);
     Ok(())
 }
 

@@ -330,7 +330,16 @@ pub fn catalog_with_profile(
                 }
                 None => None,
             }),
-        None => None,
+        None => {
+            let role_profile = agents::own(loaded).and_then(|role| role.profile);
+            let role_name = agents::own_name();
+            role_profile
+                .filter(|name| profiles.iter().any(|p| &p.name == name))
+                .or_else(|| {
+                    (role_name != agents::MAIN && profiles.iter().any(|p| p.name == role_name))
+                        .then_some(role_name)
+                })
+        }
     };
 
     let (mut mode, mut rules) = settings::judging(loaded);
@@ -347,7 +356,7 @@ pub fn catalog_with_profile(
     {
         skill_allow.clone_from(&profile.skills_allow);
         tool_filter = profile.effective_tool_filter();
-        profile_grants.clone_from(&profile.allow);
+        profile_grants = profiles::scoped_grants(&profile.allow, is_child);
     } else if let Some(role) = agents::own(loaded) {
         if let Some(m) = role.mode {
             mode = m;
@@ -382,19 +391,12 @@ pub fn catalog_with_profile(
         if !role.delegate {
             tool_filter = tool_filter.without("spawn");
         }
-        profile_grants = if is_child {
-            let parent: Vec<magi_proto::permit::Grant> = std::env::var(magi_tools::builtin::GRANTS)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            magi_proto::permit::narrow(&role.allow, &parent)
-        } else {
-            role.allow
-        };
+        profile_grants = profiles::scoped_grants(&role.allow, is_child);
         role_preload = role.skills_preload;
     }
 
-    let tooling = tooling(loaded);
+    let mut tooling = tooling(loaded);
+    agents::append_profile_kinds(&mut tooling.kinds, &profiles);
     for profile in &profiles {
         if let Some(allowed) = &profile.agents {
             for agent in allowed {

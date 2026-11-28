@@ -60,6 +60,55 @@ type Draining = (
 );
 static DRAINING: std::sync::OnceLock<Draining> = std::sync::OnceLock::new();
 
+type AskingSlot = (
+    std::sync::Weak<dyn magi_tools::question::Asks>,
+    std::sync::Weak<refreshing::Models>,
+);
+static ASKING: std::sync::OnceLock<AskingSlot> = std::sync::OnceLock::new();
+
+/// Put a melchior adoption request to any attached UI (TUI, Web, Quickshell) through the host's
+/// native question channel. Returns `(accepted, grants_to_lend)`.
+pub async fn ask_adoption(who: &str, why: &str) -> (bool, Vec<magi_proto::permit::Grant>) {
+    let Some((asks, models)) = ASKING.get() else {
+        return (false, Vec::new());
+    };
+    let (Some(asks), Some(models)) = (asks.upgrade(), models.upgrade()) else {
+        return (false, Vec::new());
+    };
+    let them = who.rsplit('/').next().unwrap_or(who);
+    let reason = if why.trim().is_empty() {
+        "no reason given".to_owned()
+    } else {
+        format!("“{}”", why.trim())
+    };
+    let ask = magi_proto::tooling::Ask {
+        question: format!("`{them}` asks to work under this session — {reason}"),
+        options: vec![
+            magi_proto::tooling::Answer {
+                id: "yes".to_owned(),
+                label: "Accept".to_owned(),
+                about: "Adopt as child and lend this session's grants".to_owned(),
+            },
+            magi_proto::tooling::Answer {
+                id: "no".to_owned(),
+                label: "Decline".to_owned(),
+                about: "Refuse adoption".to_owned(),
+            },
+        ],
+        detail: Vec::new(),
+    };
+    let answer = tokio::task::spawn_blocking(move || asks.ask("melchior", &ask))
+        .await
+        .ok()
+        .flatten();
+    if answer.as_deref() == Some("yes") {
+        let grants = models.catalog.read().await.grants.clone();
+        (true, grants)
+    } else {
+        (false, Vec::new())
+    }
+}
+
 /// Hand over anything a turn settled that has not reached balthasar yet. Called on the way out,
 /// after the last turn and before the socket goes. A failure is logged rather than returned: the
 /// last exchange is then missing from the store, and the next run's `--resume` comes back short.
@@ -434,6 +483,7 @@ async fn serve_prepared(
         catalog.unattended,
         catalog::Unattended::Park | catalog::Unattended::JudgeThenPark
     );
+    let label = subagent_label(&catalog.environ);
     let asker = Arc::new(
         crate::asking::Asker::serving(
             Arc::clone(&session),
@@ -442,6 +492,7 @@ async fn serve_prepared(
                 .environ
                 .get("MAGI_PARENT_HOST_SOCKET")
                 .map(Into::into),
+            label,
             park,
         )
         .await,
@@ -452,6 +503,7 @@ async fn serve_prepared(
         Arc::clone(&knows) as Arc<dyn magi_tools::holding::Answers>,
         Arc::clone(&holding),
     );
+    let _ = ASKING.set((Arc::downgrade(&person.asks), Arc::downgrade(&models)));
     let person = guard(person, judge_asks, &catalog, &session, Arc::clone(&pending)).await;
     let worker = Arc::new(tokio::sync::RwLock::new(
         backend
@@ -524,7 +576,23 @@ async fn serve_prepared(
 }
 
 pub mod meta;
-pub use meta::{set_peers, set_siblings};
+pub use meta::{set_children_active, set_peers, set_siblings};
+
+fn subagent_label(environ: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    let id = environ
+        .get("MAGI_MELCHIOR_ID")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())?;
+    let role = environ
+        .get("MAGI_MELCHIOR_ROLE")
+        .and_then(|s| s.lines().next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Some(match role {
+        Some(role) => format!("{role}/{id}"),
+        None => id.to_owned(),
+    })
+}
 mod refreshing;
 mod serving;
 use serving::{Served, connection, controller_key};

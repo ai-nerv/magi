@@ -38,13 +38,19 @@ struct Minted {
     environment: std::collections::BTreeMap<String, String>,
 }
 
+#[derive(Default)]
+pub struct ForkOptions<'a> {
+    pub role: Option<&'a str>,
+    pub role_description: Option<&'a str>,
+    pub profile: Option<&'a str>,
+    pub cwd: Option<&'a std::path::Path>,
+    pub worktree: bool,
+    pub prompt: Option<&'a str>,
+}
+
 /// Name a child, start it, and say what it is called. `role` and `role_description` go to melchior
-/// rather than onto the spawn, so a role is in the directory at birth. `prompt` is optional.
-pub fn fork(
-    role: Option<&str>,
-    role_description: Option<&str>,
-    prompt: Option<&str>,
-) -> Result<()> {
+/// rather than onto the spawn, so a role is in the directory at birth.
+pub fn fork(opts: ForkOptions<'_>) -> Result<()> {
     let parent = session_pid()?;
     if !has_leave(parent) {
         bail!("this session was started without leave to start children of its own");
@@ -54,7 +60,7 @@ pub fn fork(
         || magi_host::broker::MELCHIOR.to_owned(),
         crate::config::mind,
     );
-    let mut minted = mint(&program, role, role_description)?;
+    let mut minted = mint(&program, opts.role, opts.role_description)?;
     let secret = minted
         .token
         .take()
@@ -68,15 +74,93 @@ pub fn fork(
     let harness = std::env::current_exe()
         .context("magi could not find its own binary, so it has nothing to start a child with")?;
     let logs = magi_ipc::private_dir(&magi_ipc::runtime_dir("magi")?.join("children"))?;
-    let started = start(&harness, &minted, parent, prompt, handed.as_deref(), &logs);
-    if started.is_err()
-        && let Some(path) = &handed
-    {
-        let _ = std::fs::remove_file(path);
+
+    let (work_dir, worktree_path) = resolve_workdir(&minted.id, opts.cwd, opts.worktree)?;
+    let prompt_buf;
+    let prompt = match (&worktree_path, opts.prompt) {
+        (Some(wt), Some(text)) => {
+            prompt_buf = format!(
+                "[Isolated git worktree: {} — make all edits here and include this path in your report.]\n\n{text}",
+                wt.display()
+            );
+            Some(prompt_buf.as_str())
+        }
+        (Some(wt), None) => {
+            prompt_buf = format!(
+                "[Isolated git worktree: {} — make all edits here.]",
+                wt.display()
+            );
+            Some(prompt_buf.as_str())
+        }
+        (None, text) => text,
+    };
+    let started = start_with(
+        &harness,
+        &minted,
+        parent,
+        opts.profile,
+        work_dir.as_deref(),
+        worktree_path.as_deref(),
+        prompt,
+        handed.as_deref(),
+        &logs,
+    );
+    if started.is_err() {
+        if let Some(path) = &handed {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(wt) = &worktree_path {
+            cleanup_worktree(wt);
+        }
     }
     started?;
     println!("{}", minted.id);
     Ok(())
+}
+
+fn resolve_workdir(
+    child_id: &str,
+    explicit_cwd: Option<&std::path::Path>,
+    worktree: bool,
+) -> Result<(Option<std::path::PathBuf>, Option<std::path::PathBuf>)> {
+    if let Some(dir) = explicit_cwd {
+        if !dir.is_dir() {
+            bail!("--cwd {} is not an existing directory", dir.display());
+        }
+        if !worktree {
+            return Ok((Some(dir.to_path_buf()), None));
+        }
+    }
+    if !worktree {
+        return Ok((None, None));
+    }
+    let base = match explicit_cwd {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir().context("reading current directory for --worktree")?,
+    };
+    let root = magi_ipc::private_dir(&magi_ipc::runtime_dir("magi")?.join("worktrees"))?;
+    let dest = root.join(child_id);
+    let out = Command::new("git")
+        .current_dir(&base)
+        .args(["worktree", "add", "--detach"])
+        .arg(&dest)
+        .arg("HEAD")
+        .output()
+        .context("running `git worktree add` for subagent")?;
+    if !out.status.success() {
+        bail!(
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok((Some(dest.clone()), Some(dest)))
+}
+
+fn cleanup_worktree(path: &std::path::Path) {
+    let _ = Command::new("git")
+        .args(["worktree", "remove", "--force"])
+        .arg(path)
+        .output();
 }
 
 /// The session this fork belongs to. Refused rather than guessed at: a fork with no parent to watch
@@ -141,10 +225,28 @@ fn mint(program: &str, role: Option<&str>, description: Option<&str>) -> Result<
 
 /// Exactly how a child is started: what is on its argv, and what is in its environment. Split from
 /// [`start`] so the tests read a real one back rather than a copy that outlives a changed spawn.
+#[cfg(test)]
 fn spawning(
     harness: &std::path::Path,
     minted: &Minted,
     parent: u32,
+    prompt: Option<&str>,
+    token: Option<&std::path::Path>,
+    events: Option<std::os::fd::OwnedFd>,
+) -> Command {
+    spawning_with(
+        harness, minted, parent, None, None, None, prompt, token, events,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawning_with(
+    harness: &std::path::Path,
+    minted: &Minted,
+    parent: u32,
+    profile: Option<&str>,
+    cwd: Option<&std::path::Path>,
+    worktree: Option<&std::path::Path>,
     prompt: Option<&str>,
     token: Option<&std::path::Path>,
     events: Option<std::os::fd::OwnedFd>,
@@ -160,11 +262,20 @@ fn spawning(
         .arg("--headless")
         .arg("--tied")
         .arg(parent.to_string());
+    if let Some(profile) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+        starting.arg("--profile").arg(profile);
+    }
     // After `--`, so a prompt that begins with a dash is a prompt and not a flag.
     if let Some(prompt) = prompt {
         starting.arg("--").arg(prompt);
     }
+    if let Some(dir) = cwd {
+        starting.current_dir(dir);
+    }
     starting.envs(&minted.environment);
+    if let Some(wt) = worktree {
+        starting.env("MAGI_WORKTREE", wt);
+    }
     for named in crate::balthasar::AGENT {
         starting.env(named, &minted.id);
     }
@@ -179,15 +290,29 @@ fn spawning(
     starting
 }
 
-/// Spawn the child, and give up on it if it dies while we are still watching. stdout goes nowhere:
-/// `magi fork` is usually run through a tool whose output is a pipe somebody reads to the end, and
-/// a child holding it open is a tool call that never returns. stderr goes to `<logs>/<id>.log`,
-/// which outlives this process, so the child can always write it. `harness` comes from the caller
-/// so a test can point it at a program that does not start.
+/// Spawn the child, and give up on it if it dies while we are still watching.
+#[cfg(test)]
 fn start(
     harness: &std::path::Path,
     minted: &Minted,
     parent: u32,
+    prompt: Option<&str>,
+    token: Option<&std::path::Path>,
+    logs: &std::path::Path,
+) -> Result<()> {
+    start_with(
+        harness, minted, parent, None, None, None, prompt, token, logs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_with(
+    harness: &std::path::Path,
+    minted: &Minted,
+    parent: u32,
+    profile: Option<&str>,
+    cwd: Option<&std::path::Path>,
+    worktree: Option<&std::path::Path>,
     prompt: Option<&str>,
     token: Option<&std::path::Path>,
     logs: &std::path::Path,
@@ -203,10 +328,12 @@ fn start(
         .with_context(|| format!("the child's log {} could not be opened", log.display()))?;
     let events = crate::agent_events::take()
         .and_then(|branch| branch.prepare(std::fs::File::open("/dev/null").ok()?).ok());
-    let mut child = spawning(harness, minted, parent, prompt, token, events)
-        .stderr(written)
-        .spawn()
-        .context("the child session could not be started")?;
+    let mut child = spawning_with(
+        harness, minted, parent, profile, cwd, worktree, prompt, token, events,
+    )
+    .stderr(written)
+    .spawn()
+    .context("the child session could not be started")?;
     let deadline = Instant::now() + WATCH;
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait().unwrap_or(None) {
@@ -509,7 +636,7 @@ mod tests {
     fn a_session_without_leave_to_spawn_forks_nothing() {
         // Probed in a child process, so the variables are set in its environment and not this one's.
         if let Ok(expected) = std::env::var("MAGI_FORK_PROBE") {
-            let why = fork(None, None, None)
+            let why = fork(ForkOptions::default())
                 .expect_err("nothing to mint with")
                 .to_string();
             assert_eq!(

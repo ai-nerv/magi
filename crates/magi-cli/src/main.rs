@@ -188,6 +188,15 @@ enum Command {
         /// What that role means, in a sentence a coordinator can route by.
         #[arg(long)]
         role_description: Option<String>,
+        /// Session profile (`magi.profiles` or `profiles/*.md`) for the child.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Working directory for the child session.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Create an isolated git worktree at HEAD for the child session.
+        #[arg(long)]
+        worktree: bool,
         /// What the child should get on with. Without it, it comes up idle and waits to be told.
         prompt: Option<String>,
     },
@@ -412,12 +421,18 @@ async fn run(cli: Cli, opening: Option<opening::Opening>) -> Result<()> {
         Some(Command::Fork {
             role,
             role_description,
+            profile,
+            cwd: fork_cwd,
+            worktree,
             prompt,
-        }) => forking::fork(
-            role.as_deref(),
-            role_description.as_deref(),
-            prompt.as_deref(),
-        ),
+        }) => forking::fork(forking::ForkOptions {
+            role: role.as_deref(),
+            role_description: role_description.as_deref(),
+            profile: profile.as_deref(),
+            cwd: fork_cwd.as_deref(),
+            worktree,
+            prompt: prompt.as_deref(),
+        }),
         Some(Command::Tools) => {
             tools::print(how)?;
             Ok(())

@@ -367,6 +367,27 @@ impl Melchior {
         let _ = writeln!(told, "{line}");
         let _ = told.flush();
     }
+
+    /// Reply to a melchior adoption request with the user's decision and optional lent grants.
+    pub fn answered(
+        &mut self,
+        id: &str,
+        accept: bool,
+        lending: Option<&[magi_proto::permit::Grant]>,
+    ) {
+        let Some(told) = self.told.as_mut() else {
+            return;
+        };
+        let line = serde_json::json!({
+            "event": "answered",
+            "id": id,
+            "accept": accept,
+            "handover": lending.and_then(|grants| serde_json::to_string(grants).ok()),
+        });
+        if let Err(why) = writeln!(told, "{line}").and_then(|()| told.flush()) {
+            magi_model::noted!("melchior: the answer to {id} did not reach the layer: {why}");
+        }
+    }
 }
 
 impl Drop for Melchior {

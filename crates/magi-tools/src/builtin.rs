@@ -106,7 +106,20 @@ impl Spawn {
 impl Spawn {
     /// The `magi fork` argv for one child: its role, what the role is for, and after `--` the
     /// brief, so a brief that begins with a dash is never read as a flag.
+    #[cfg(test)]
     fn argv(&self, role: Option<&str>, kind: Option<&Kind>, prompt: Option<&str>) -> Vec<String> {
+        self.argv_with(role, kind, None, None, false, prompt)
+    }
+
+    fn argv_with(
+        &self,
+        role: Option<&str>,
+        kind: Option<&Kind>,
+        profile: Option<&str>,
+        cwd: Option<&str>,
+        worktree: bool,
+        prompt: Option<&str>,
+    ) -> Vec<String> {
         let mut argv = vec!["fork".to_owned()];
         if let Some(role) = role {
             argv.push(format!("--role={role}"));
@@ -116,6 +129,15 @@ impl Spawn {
         if let Some(kind) = kind.filter(|kind| !kind.description.is_empty()) {
             let about: String = kind.description.chars().take(DESCRIBED).collect();
             argv.push(format!("--role-description={about}"));
+        }
+        if let Some(profile) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+            argv.push(format!("--profile={profile}"));
+        }
+        if let Some(cwd) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            argv.push(format!("--cwd={cwd}"));
+        }
+        if worktree {
+            argv.push("--worktree".to_owned());
         }
         // A task carries a closing line telling the child to report back to this session.
         if let Some(prompt) = prompt {
@@ -180,6 +202,21 @@ impl Tool for Spawn {
             "type": "object",
             "properties": {
                 "role": role_schema,
+                "profile": {
+                    "type": "string",
+                    "description": "Optional session profile (`magi.profiles` or `profiles/*.md`) to run \
+                                    this subagent with, e.g. `explorer` or `reviewer`. If omitted and \
+                                    `role` matches a profile name, that profile is used automatically.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional working directory for the subagent.",
+                },
+                "worktree": {
+                    "type": "boolean",
+                    "description": "If true, create an isolated git worktree at HEAD for this subagent so \
+                                    parallel editors never collide on the same working tree.",
+                },
                 "prompt": {
                     "type": "string",
                     "description": "The complete brief: the goal, the files it owns and must stay \
@@ -211,27 +248,31 @@ impl Tool for Spawn {
             );
         };
         let role = arguments["role"].as_str();
+        let profile = arguments["profile"].as_str();
+        let cwd = arguments["cwd"].as_str();
+        let worktree = arguments["worktree"].as_bool().unwrap_or(false);
         let prompt = arguments["prompt"].as_str();
-        let kind = role.and_then(|role| self.kinds.iter().find(|kind| kind.name == role));
+        let effective_role = role.or(profile);
+        let kind = effective_role.and_then(|r| self.kinds.iter().find(|kind| kind.name == r));
         if self.strict_kinds && kind.is_none() {
             let allowed: Vec<&str> = self.kinds.iter().map(|k| k.name.as_str()).collect();
             return Output::error(format!(
                 "role {:?} is not allowed by the active profile; allowed agents: {}",
-                role.unwrap_or(""),
+                effective_role.unwrap_or(""),
                 allowed.join(", ")
             ));
         }
         // A child started with `delegate: false`, or in a role that may not, may not spawn in turn.
         let delegate = arguments["delegate"].as_bool().unwrap_or(true)
             && kind.is_none_or(|kind| kind.delegate);
-        // What the `run` grant sees: binary and role, not the free-text `prompt` — whose `(` would
-        // trip the chain guard and defeat a standing grant, and which is the child's task anyway.
+        // What the `run` grant sees: binary, role, profile, and worktree — never the free-text prompt.
         let asked = format!(
             "{} {}",
             exe.display(),
-            self.argv(role, None, None).join(" ")
+            self.argv_with(effective_role, None, profile, None, worktree, None)
+                .join(" ")
         );
-        let mut shown = self.argv(role, kind, prompt);
+        let mut shown = self.argv_with(effective_role, kind, profile, cwd, worktree, prompt);
         if let Err(why) = ops.allow(
             "spawn",
             &magi_proto::permit::Action::Run {
@@ -551,5 +592,24 @@ mod tests {
         assert_eq!(argv.len(), ended + 2, "the brief alone follows: {argv:?}");
         assert!(argv[ended + 1].starts_with("--yes do it"), "{argv:?}");
         assert!(argv[..ended].iter().all(|arg| !arg.contains("do it")));
+    }
+
+    #[test]
+    fn profile_cwd_and_worktree_flags_precede_prompt() {
+        let spawn = Spawn::new(std::collections::BTreeMap::new(), true, Vec::new());
+        let argv = spawn.argv_with(
+            Some("explorer"),
+            None,
+            Some("explorer"),
+            Some("/tmp/repo"),
+            true,
+            Some("inspect crate"),
+        );
+        let ended = argv.iter().position(|arg| arg == "--").expect("--");
+        assert!(argv[..ended].contains(&"--role=explorer".to_owned()));
+        assert!(argv[..ended].contains(&"--profile=explorer".to_owned()));
+        assert!(argv[..ended].contains(&"--cwd=/tmp/repo".to_owned()));
+        assert!(argv[..ended].contains(&"--worktree".to_owned()));
+        assert!(argv[ended + 1].starts_with("inspect crate"));
     }
 }

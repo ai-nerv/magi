@@ -22,6 +22,14 @@ pub struct SessionInfo {
     pub project: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub named: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    #[serde(default)]
+    pub children_active: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<magi_proto::ModelInfo>,
     pub thinking: String,
@@ -71,6 +79,14 @@ struct InspectedWire {
     project: String,
     #[serde(default)]
     named: Option<String>,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    run: Option<String>,
+    #[serde(default)]
+    children_active: usize,
     #[serde(default)]
     model: Option<magi_proto::ModelInfo>,
     #[serde(default)]
@@ -157,6 +173,10 @@ pub async fn probe(socket: &Path) -> Option<SessionInfo> {
         cwd: wire.cwd,
         project: wire.project,
         named: wire.named,
+        parent: wire.parent,
+        role: wire.role,
+        run: wire.run,
+        children_active: wire.children_active,
         model: wire.model,
         thinking: wire.thinking,
         status: wire.status,

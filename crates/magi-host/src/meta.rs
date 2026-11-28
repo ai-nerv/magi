@@ -17,6 +17,7 @@ const MAX_FILES: usize = 200;
 struct RuntimeInfo {
     peers: Vec<serde_json::Value>,
     siblings: [bool; 2],
+    children_active: usize,
 }
 
 static RUNTIME: std::sync::OnceLock<std::sync::RwLock<RuntimeInfo>> = std::sync::OnceLock::new();
@@ -39,6 +40,13 @@ pub fn set_siblings(melchior: bool, balthasar: bool) {
     }
 }
 
+/// Publish how many child agents this session currently has active.
+pub fn set_children_active(count: usize) {
+    if let Ok(mut guard) = runtime_slot().write() {
+        guard.children_active = count;
+    }
+}
+
 /// Extended read-only session inspection payload returned for `UiCommand::Inspect`.
 #[derive(serde::Serialize)]
 pub(crate) struct Inspected {
@@ -50,6 +58,13 @@ pub(crate) struct Inspected {
     pub(crate) project: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) named: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) run: Option<String>,
+    pub(crate) children_active: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) profile: Option<String>,
     pub(crate) profiles: Vec<(String, String)>,
@@ -77,6 +92,26 @@ pub(crate) async fn inspect(
     drop(held);
 
     let named = named_from(&catalog.environ);
+    let parent = catalog
+        .environ
+        .get("MAGI_MELCHIOR_PARENT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let role = catalog
+        .environ
+        .get("MAGI_MELCHIOR_ROLE")
+        .and_then(|s| s.lines().next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let run = catalog
+        .environ
+        .get("MAGI_MELCHIOR_SESSION")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| Some(session_id.clone()));
     let project = project_name(&catalog.cwd, &catalog.environ);
     let runtime = runtime_slot()
         .read()
@@ -89,6 +124,10 @@ pub(crate) async fn inspect(
         cwd: catalog.cwd.display().to_string(),
         project,
         named,
+        parent,
+        role,
+        run,
+        children_active: runtime.children_active,
         profile,
         profiles,
         plugin_status,
@@ -155,6 +194,10 @@ pub(crate) async fn answer(
                     "cwd": info.cwd,
                     "project": info.project,
                     "named": info.named,
+                    "parent": info.parent,
+                    "role": info.role,
+                    "run": info.run,
+                    "children_active": info.children_active,
                     "model": info.details.model,
                     "thinking": info.details.thinking,
                     "status": info.details.status,

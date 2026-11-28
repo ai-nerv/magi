@@ -344,6 +344,11 @@ multiple concurrent UIs (up to 64 per session) all attach to the same live `.hos
 - `magi attach [id]` (`magi --attach <id>`) — attaches a TUI to an existing session (`--view-only`
   for a read-only mirror that never counts as an approver).
 - `magi stop <id>` — gracefully stops a live session.
+- `magi fork --role <r> --profile <p> --cwd <dir> --worktree "<prompt>"` (and the `spawn` tool) —
+  starts a full subagent session with any configured profile (matching profile names activate
+  automatically), optional working directory or isolated git worktree, barrier-coalesced parent
+  wakeups, and labeled permission forwarding (`role/id: tool`, or local prompts whenever a UI is
+  attached directly to that subagent).
 - Inside the TUI:
   - `:detach` / `:d` (or closing the terminal / `SIGHUP`) — disconnects the TUI while the session
     keeps running.
