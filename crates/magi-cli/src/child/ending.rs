@@ -4,9 +4,20 @@ use anyhow::Result;
 use magi_ipc::{FrameReader, FrameWriter};
 use magi_proto::{AgentStatus, HarnessEvent, UiCommand};
 
-pub(super) fn signal() -> std::io::Result<Pin<Box<dyn Future<Output = ()> + Send>>> {
+pub(super) fn signal(detached: bool) -> std::io::Result<Pin<Box<dyn Future<Output = ()> + Send>>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
+    if detached {
+        let mut hup = signal(SignalKind::hangup())?;
+        return Ok(Box::pin(async move {
+            loop {
+                tokio::select! {
+                    _ = term.recv() => break,
+                    _ = hup.recv() => {}
+                }
+            }
+        }));
+    }
     Ok(Box::pin(async move {
         tokio::select! {
             _ = term.recv() => {}

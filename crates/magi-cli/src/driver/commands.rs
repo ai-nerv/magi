@@ -4,11 +4,13 @@
 use crate::app::App;
 use magi_proto::UiCommand;
 
-/// Whether a slash command asked the UI to exit.
+/// Whether a colon command asked the UI to detach, close, stop the session, or send a command.
 #[derive(Debug, PartialEq)]
 pub(super) enum Control {
     Continue,
+    Detach,
     Quit,
+    Stop,
     /// Something only the session can do.
     Send(UiCommand),
 }
@@ -16,9 +18,9 @@ pub(super) enum Control {
 /// Run a colon command locally, or turn it into a [`UiCommand`] for the session.
 pub(super) fn run_command(input: &str, app: &mut App) -> Control {
     match input.split_whitespace().next().unwrap_or_default() {
-        // `:q` and `:qa` do the same thing today: magi starts no subagents, and the `melchior serve`
-        // beside it and the tool peers below it already go when this process goes.
-        ":quit" | ":q" | ":quitall" | ":qa" => Control::Quit,
+        ":detach" | ":d" => Control::Detach,
+        ":quit" | ":q" => Control::Quit,
+        ":stop" | ":kill" | ":quitall" | ":qa" => Control::Stop,
         // Clears both the view and what the model is shown, on whichever session is on screen; the
         // branch is journalled, so the record survives.
         ":clear" => {
@@ -192,8 +194,11 @@ mod quitting {
         }
     }
 
-    fn ran(input: &str) -> bool {
-        matches!(run_command(input, &mut App::new()), Control::Quit)
+    fn leaves(input: &str) -> bool {
+        matches!(
+            run_command(input, &mut App::new()),
+            Control::Quit | Control::Stop | Control::Detach
+        )
     }
 
     #[test]
@@ -215,16 +220,22 @@ mod quitting {
     }
 
     #[test]
-    fn both_spellings_leave() {
-        for said in [":q", ":quit", ":qa", ":quitall"] {
-            assert!(ran(said), "{said} did not leave");
+    fn detach_quit_and_stop_spellings() {
+        for said in [":d", ":detach"] {
+            assert_eq!(run_command(said, &mut App::new()), Control::Detach);
+        }
+        for said in [":q", ":quit"] {
+            assert_eq!(run_command(said, &mut App::new()), Control::Quit);
+        }
+        for said in [":qa", ":quitall", ":stop", ":kill"] {
+            assert_eq!(run_command(said, &mut App::new()), Control::Stop);
         }
     }
 
     #[test]
     fn nothing_else_does() {
         for said in [":quite", ":qq", ":quitter", ":clear", "q", "quit", ""] {
-            assert!(!ran(said), "{said:?} left");
+            assert!(!leaves(said), "{said:?} left");
         }
     }
 
@@ -235,6 +246,8 @@ mod quitting {
             .into_iter()
             .map(|c| c.value)
             .collect();
+        assert!(offered.iter().any(|c| c == ":detach"), "{offered:?}");
+        assert!(offered.iter().any(|c| c == ":stop"), "{offered:?}");
         assert!(offered.iter().any(|c| c == ":quit"), "{offered:?}");
         assert!(offered.iter().any(|c| c == ":quitall"), "{offered:?}");
     }

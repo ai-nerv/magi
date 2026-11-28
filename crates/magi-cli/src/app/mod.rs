@@ -139,9 +139,6 @@ pub struct App {
     /// What the provider published about a model, by its name, once asked; and an answer on its way.
     pub details: Option<(String, Result<magi_tui::model_card::Details, String>)>,
     pub details_rx: Option<std::sync::mpsc::Receiver<crate::app::views::Answered>>,
-    /// An id `--attach` named to watch: held until that agent appears on the roster, then the screen
-    /// points at it and this clears. `None` for an ordinary session.
-    pub attach_wanted: Option<String>,
     /// Started with `--view-only`: nothing this screen sends may change a session.
     pub view_only: bool,
     pub corner: magi_tui::corner::Corner,
@@ -244,7 +241,6 @@ impl App {
             reader: crate::attachments::Reader::default(),
             details: None,
             details_rx: None,
-            attach_wanted: None,
             view_only: false,
             corner: magi_tui::corner::Corner::default(),
             laid: None,
@@ -460,27 +456,6 @@ impl App {
     #[must_use]
     pub fn is_busy(&self) -> bool {
         !matches!(self.status, AgentStatus::Idle)
-    }
-
-    /// The coarse phase this session reports to the roster — what a coordinator reads off the tree.
-    /// Working while a turn runs; blocked (with a one-line cause) when the last turn errored; idle
-    /// otherwise. Mechanical: derived from turn state, never from anything the model chose to say.
-    /// `finished` belongs to the headless path, which knows its assigned work is done — not here,
-    /// where an interactive session going quiet only means "ready for more".
-    #[must_use]
-    pub fn phase(&self) -> (magi_proto::Phase, Option<String>) {
-        use magi_proto::Phase;
-        if self.is_busy() {
-            return (Phase::Working, None);
-        }
-        if let Some(Entry::Assistant {
-            error: Some(why), ..
-        }) = self.entries.last()
-        {
-            let cause = why.lines().next().unwrap_or(why).chars().take(80).collect();
-            return (Phase::Blocked, Some(cause));
-        }
-        (Phase::Idle, None)
     }
 
     /// Drop the transcript without touching the daemon: the journal is append-only and `/clear` only hides it.

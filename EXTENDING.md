@@ -332,15 +332,32 @@ Stable at surface 1:
 Not stable, and will change without the number moving: anything not named above, the exact wording
 of a description, and the contents of the shipped configuration.
 
-## 8. Headless sessions and `magi serve`
+## 8. Unified sessions, detach/attach, and `magi serve`
 
-Standalone headless sessions (`magi --headless`) default to `--on-unattended judge` (consult the
-configured second-model judge when no approving UI is attached, falling back to parking
-`PermissionAsked` in `Pending` until a UI attaches and answers). Pass `--on-unattended park` to
-always hold approvals for a UI, or `--on-unattended deny` to refuse immediately.
+Every `magi` session runs as an independent headless host process — there is no split between TUI
+and headless sessions. The TUI (`magi`), `magi attach [id]`, `magi serve` (Web UI / Quickshell), and
+multiple concurrent UIs (up to 64 per session) all attach to the same live `.host` Unix socket:
 
-Run `magi serve` to expose all live sessions (headless and TUI) to external UIs such as a Web UI,
-Quickshell (Wayland/QML), or scripts over two local transports simultaneously:
+- `magi` — spawns a detached session host and attaches the TUI as a client.
+- `magi --headless` — starts the exact same session host without opening a TUI.
+- `magi sessions` (`magi ls`) — lists all live sessions on this machine.
+- `magi attach [id]` (`magi --attach <id>`) — attaches a TUI to an existing session (`--view-only`
+  for a read-only mirror that never counts as an approver).
+- `magi stop <id>` — gracefully stops a live session.
+- Inside the TUI:
+  - `:detach` / `:d` (or closing the terminal / `SIGHUP`) — disconnects the TUI while the session
+    keeps running.
+  - `:quit` / `:q` — detaches if another UI is attached (or `--view-only`); stops the session when
+    you are the last UI.
+  - `:stop` / `:kill` / `:qa` — stops the session for all UIs.
+
+Sessions default to `--on-unattended judge` (consult the configured second-model judge when no
+approving UI is attached, falling back to parking `PermissionAsked` in `Pending` until any UI
+attaches and answers). Pass `--on-unattended park` to always hold approvals for a UI, or
+`--on-unattended deny` to refuse immediately.
+
+Run `magi serve` to expose all live sessions to external UIs such as a Web UI, Quickshell
+(Wayland/QML), or scripts over two local transports simultaneously:
 
 - **HTTP/1.1 + WebSocket JSON** (`--bind 127.0.0.1:7780`, Bearer token auto-generated in
   `$XDG_RUNTIME_DIR/magi/gateway.token` mode `0600`, `--allow-origin` for extra CORS origins):

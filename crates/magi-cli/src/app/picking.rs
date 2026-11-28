@@ -31,6 +31,7 @@ pub enum Picking {
         offers: Vec<magi_proto::permit::Scope>,
     },
     /// Answered down the pipe to melchior, not over this session's own socket.
+    #[cfg(test)]
     Adoption {
         id: String,
     },
@@ -40,10 +41,11 @@ impl Picking {
     /// Whether a caller — a turn on this socket, or a request held in melchior — waits on this.
     #[must_use]
     pub const fn blocking(&self) -> bool {
-        matches!(
-            self,
-            Self::Permission { .. } | Self::Asked { .. } | Self::Adoption { .. }
-        )
+        #[cfg(test)]
+        if matches!(self, Self::Adoption { .. }) {
+            return true;
+        }
+        matches!(self, Self::Permission { .. } | Self::Asked { .. })
     }
 }
 
@@ -120,7 +122,9 @@ impl crate::app::App {
                 return None;
             }
             // Taken above: its answer is not a `UiCommand`.
-            Some(Picking::Adoption { .. }) | None => return None,
+            #[cfg(test)]
+            Some(Picking::Adoption { .. }) => return None,
+            None => return None,
         })
     }
 }

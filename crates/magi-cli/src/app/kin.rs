@@ -6,6 +6,7 @@ use super::App;
 impl App {
     /// A message arrived from another session. Handed to the session rather than pushed onto the
     /// transcript here, or the model would never see it.
+    #[cfg(test)]
     pub fn received(&mut self, who: &str, sort: &str, text: &str) -> magi_proto::UiCommand {
         // melchior cannot work this out for itself: it cannot see a turn end.
         self.waiting += 1;
@@ -19,6 +20,7 @@ impl App {
 
     /// What the sender is, as the roster has it: a child is filed under its parent's `main` and
     /// its own name does not say it is an explorer. Failing that, what its name says.
+    #[cfg(test)]
     fn role_of(&self, who: &str) -> String {
         let id = who.rsplit('/').next().unwrap_or(who);
         let known = relation(who, &self.named);
@@ -34,6 +36,7 @@ impl App {
             .map_or(known, str::to_owned)
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn unanswered(&self) -> usize {
         self.waiting
@@ -138,6 +141,7 @@ mod tests {
 impl App {
     /// Another session is asking to become this one's child. Put to the person, not the model, since
     /// accepting lends this session's authority away. Answered by [`Picking::Adoption`](super::Picking::Adoption).
+    #[cfg(test)]
     pub fn asked_to_adopt(&mut self, id: &str, who: &str, why: &str) {
         let them = who.rsplit('/').next().unwrap_or(who);
         // Quoted, because this is the one part of the question somebody else wrote.
@@ -170,6 +174,7 @@ impl App {
     }
 
     /// What this session may do, for lending to a child. A copy taken at the moment of accepting.
+    #[cfg(test)]
     #[must_use]
     pub fn lending(&self) -> Vec<magi_proto::permit::Grant> {
         self.granted.clone()

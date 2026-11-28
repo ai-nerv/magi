@@ -138,7 +138,7 @@ pub enum Heard {
 }
 
 // The message id melchior also sends is not taken; a model wanting the thread asks inbox.
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Peer {
     pub id: String,
     #[serde(default)]
@@ -174,7 +174,7 @@ pub struct Peer {
 }
 
 /// What one agent spent on one model, as the roster carries it.
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Spent {
     pub model: String,
@@ -236,7 +236,6 @@ pub struct Melchior {
     /// One session melchior says is listening, and where it draws: a host socket is named after a key
     /// its own process keeps private.
     hears: Option<BufReader<std::process::ChildStdout>>,
-    program: String,
     pub named: String,
     /// Empty from a melchior too old to say — see [`run_of`], which is what magi falls back to.
     pub run: String,
@@ -315,18 +314,11 @@ impl Melchior {
                 child,
                 told,
                 hears: Some(reading),
-                program: program.to_owned(),
                 named,
                 run,
             },
             std::path::PathBuf::from(at),
         ))
-    }
-
-    /// What to tell the model about the sessions this prompt named, asked of this session's melchior.
-    #[must_use]
-    pub fn briefing(&self, text: &str, project: &str) -> String {
-        briefing(&self.program, text, project)
     }
 
     /// Taken rather than borrowed because reading it blocks, and the rest here is on the frame loop.
@@ -374,29 +366,6 @@ impl Melchior {
         // Best effort: melchior having gone away is a session without siblings.
         let _ = writeln!(told, "{line}");
         let _ = told.flush();
-    }
-
-    /// Say what the person decided about a request this session was asked to answer, sent whichever way
-    /// they answered: silence leaves the asking session waiting for good. `lending` is carried unread.
-    pub fn answered(
-        &mut self,
-        id: &str,
-        accept: bool,
-        lending: Option<&[magi_proto::permit::Grant]>,
-    ) {
-        let Some(told) = self.told.as_mut() else {
-            return;
-        };
-        let line = serde_json::json!({
-            "event": "answered",
-            "id": id,
-            "accept": accept,
-            "handover": lending.and_then(|grants| serde_json::to_string(grants).ok()),
-        });
-        // Unlike `doing`, this is sent once and cannot retry, so a failure gets a log line.
-        if let Err(why) = writeln!(told, "{line}").and_then(|()| told.flush()) {
-            magi_model::noted!("melchior: the answer to {id} did not reach the layer: {why}");
-        }
     }
 }
 

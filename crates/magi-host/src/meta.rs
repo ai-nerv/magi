@@ -13,6 +13,32 @@ use tokio::sync::Mutex;
 const MAX_WALKED: usize = 2_000;
 const MAX_FILES: usize = 200;
 
+#[derive(Default, Clone)]
+struct RuntimeInfo {
+    peers: Vec<serde_json::Value>,
+    siblings: [bool; 2],
+}
+
+static RUNTIME: std::sync::OnceLock<std::sync::RwLock<RuntimeInfo>> = std::sync::OnceLock::new();
+
+fn runtime_slot() -> &'static std::sync::RwLock<RuntimeInfo> {
+    RUNTIME.get_or_init(|| std::sync::RwLock::new(RuntimeInfo::default()))
+}
+
+/// Publish the live sibling roster (`melchior` peers) for `Inspect` and `session_meta`.
+pub fn set_peers(peers: Vec<serde_json::Value>) {
+    if let Ok(mut guard) = runtime_slot().write() {
+        guard.peers = peers;
+    }
+}
+
+/// Publish sibling liveness (`[melchior, balthasar]`) for attached UIs.
+pub fn set_siblings(melchior: bool, balthasar: bool) {
+    if let Ok(mut guard) = runtime_slot().write() {
+        guard.siblings = [melchior, balthasar];
+    }
+}
+
 /// Extended read-only session inspection payload returned for `UiCommand::Inspect`.
 #[derive(serde::Serialize)]
 pub(crate) struct Inspected {
@@ -32,6 +58,8 @@ pub(crate) struct Inspected {
     pub(crate) unattended: &'static str,
     pub(crate) approvers: usize,
     pub(crate) commands: Vec<(String, String)>,
+    pub(crate) peers: Vec<serde_json::Value>,
+    pub(crate) siblings: [bool; 2],
 }
 
 pub(crate) async fn inspect(
@@ -50,6 +78,10 @@ pub(crate) async fn inspect(
 
     let named = named_from(&catalog.environ);
     let project = project_name(&catalog.cwd, &catalog.environ);
+    let runtime = runtime_slot()
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
     Inspected {
         details,
         events: crate::events::collection::runtime::status(),
@@ -63,6 +95,8 @@ pub(crate) async fn inspect(
         unattended: catalog.unattended.as_str(),
         approvers: pending.approvers(),
         commands: catalog.commands,
+        peers: runtime.peers,
+        siblings: runtime.siblings,
     }
 }
 
@@ -133,6 +167,8 @@ pub(crate) async fn answer(
                     "plugin_status": info.plugin_status,
                     "commands": commands,
                     "tools": tools,
+                    "peers": info.peers,
+                    "siblings": info.siblings,
                     "no_model": no_model,
                 }),
             }

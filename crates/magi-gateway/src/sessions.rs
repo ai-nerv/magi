@@ -36,6 +36,10 @@ pub struct SessionInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin_status: Option<String>,
     pub commands: Vec<(String, String)>,
+    #[serde(default)]
+    pub peers: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub siblings: [bool; 2],
     pub cost_micros: u64,
 }
 
@@ -89,6 +93,10 @@ struct InspectedWire {
     #[serde(default)]
     commands: Vec<(String, String)>,
     #[serde(default)]
+    peers: Vec<serde_json::Value>,
+    #[serde(default)]
+    siblings: [bool; 2],
+    #[serde(default)]
     cost_micros: u64,
 }
 
@@ -106,11 +114,20 @@ pub async fn discover(runtime_root: &Path) -> Vec<SessionInfo> {
     found.into_values().collect()
 }
 
-/// Find a live session's socket path by its gateway `id`, `session_id`, or `named` agent id.
+/// Find a live session's info by its gateway `id`, socket stem, `session_id`, `named` agent id, or path.
 pub async fn resolve(runtime_root: &Path, id: &str) -> Option<SessionInfo> {
+    let path = Path::new(id);
+    if path.is_absolute() && path.exists() {
+        return probe(path).await;
+    }
     let all = discover(runtime_root).await;
     all.into_iter().find(|s| {
         s.id == id
+            || s.socket == id
+            || Path::new(&s.socket)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                == Some(id)
             || s.session_id == id
             || s.named.as_deref() == Some(id)
             || s.named.as_deref().and_then(|n| n.rsplit('/').next()) == Some(id)
@@ -155,6 +172,8 @@ pub async fn probe(socket: &Path) -> Option<SessionInfo> {
         profiles: wire.profiles,
         plugin_status: wire.plugin_status,
         commands: wire.commands,
+        peers: wire.peers,
+        siblings: wire.siblings,
         cost_micros: wire.cost_micros,
     })
 }
@@ -196,6 +215,7 @@ pub async fn spawn(
     let mut cmd = tokio::process::Command::new(magi_bin);
     cmd.current_dir(&cwd)
         .arg("--headless")
+        .arg("--detached")
         .arg("--socket")
         .arg(&socket)
         .stdin(std::process::Stdio::null())

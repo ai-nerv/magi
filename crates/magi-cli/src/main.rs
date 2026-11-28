@@ -6,6 +6,7 @@ mod app;
 mod attachments;
 mod balthasar;
 mod child;
+mod client;
 mod clipboard;
 mod config;
 mod details;
@@ -73,7 +74,11 @@ struct Cli {
     #[arg(long)]
     headless: bool,
 
-    /// Unattended approval policy for headless sessions: `judge` (default), `park`, or `deny`.
+    /// Detach into a new POSIX session (`setsid`) and ignore SIGHUP so terminal close keeps it alive.
+    #[arg(long, hide = true)]
+    detached: bool,
+
+    /// Unattended approval policy for sessions: `judge` (default), `park`, or `deny`.
     #[arg(long, value_name = "POLICY")]
     on_unattended: Option<String>,
 
@@ -128,6 +133,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Attach the TUI to a running session (or the sole session in this directory).
+    Attach {
+        /// Session id, name, or socket path.
+        id: Option<String>,
+        /// Watch only without sending commands or counting as an approver.
+        #[arg(long)]
+        view_only: bool,
+    },
+    /// List all live sessions on this machine.
+    #[command(alias = "ls")]
+    Sessions,
+    /// Stop a live session by id or socket path.
+    Stop {
+        /// Session id, name, or socket path.
+        id: String,
+    },
     /// Serve the multi-transport headless gateway (HTTP/WebSocket JSON + Unix NDJSON).
     Serve {
         /// TCP address for HTTP/WebSocket API (default `127.0.0.1:7780`).
@@ -254,6 +275,9 @@ fn execute() -> Result<()> {
         return magi_host::images::worker().map_err(anyhow::Error::msg);
     }
     let cli = Cli::parse();
+    if cli.detached {
+        let _ = rustix::process::setsid();
+    }
     if cli.agent_event_bootstrap {
         if !(matches!(cli.command, Some(Command::Fork { .. }))
             || cli.command.is_none() && cli.headless && cli.event_child)
@@ -295,26 +319,27 @@ fn execute() -> Result<()> {
         );
         return Ok(());
     }
-    // Only a session has a prologue, so an argument error arrives without a layer being started.
-    let mut opening =
-        match (cli.command.is_none() && !(cli.print && cli.prompt.is_none())).then(|| {
-            opening::Opening::begin(
-                cli.socket.clone(),
-                cli.tied.filter(|_| cli.acp_config),
-                cli.event_child,
-                melchior::Role {
-                    name: cli.role.as_deref(),
-                    description: cli.role_description.as_deref(),
-                },
-            )
-        }) {
-            Some(Err(why)) => {
-                eprintln!("magi: {why}");
-                return Err(ReportedFailure.into());
-            }
-            Some(Ok(opening)) => Some(opening),
-            None => None,
-        };
+    // Only a host-owning invocation runs the session prologue; pure TUI clients attach to a host.
+    let hosts_session =
+        cli.command.is_none() && ((cli.print && cli.prompt.is_some()) || headless(&cli));
+    let mut opening = match hosts_session.then(|| {
+        opening::Opening::begin(
+            cli.socket.clone(),
+            cli.tied.filter(|_| cli.acp_config),
+            cli.event_child,
+            melchior::Role {
+                name: cli.role.as_deref(),
+                description: cli.role_description.as_deref(),
+            },
+        )
+    }) {
+        Some(Err(why)) => {
+            eprintln!("magi: {why}");
+            return Err(ReportedFailure.into());
+        }
+        Some(Ok(opening)) => Some(opening),
+        None => None,
+    };
     let mut execution = Execution {
         _events: opening.as_mut().and_then(|opening| opening.events.take()),
         opening,
@@ -337,6 +362,19 @@ async fn run(cli: Cli, opening: Option<opening::Opening>) -> Result<()> {
         .unwrap_or_else(|| magi_ipc::socket_for(&cwd));
 
     match cli.command {
+        Some(Command::Attach { id, view_only }) => {
+            client::attach_tui(
+                &cwd,
+                id.as_deref(),
+                cli.socket.as_deref(),
+                view_only,
+                None,
+                None,
+            )
+            .await
+        }
+        Some(Command::Sessions) => client::list_sessions(how).await,
+        Some(Command::Stop { id }) => client::stop_session(&id).await,
         Some(Command::Serve {
             bind,
             no_http,
@@ -344,26 +382,7 @@ async fn run(cli: Cli, opening: Option<opening::Opening>) -> Result<()> {
             no_unix,
             token_file,
             allow_origin,
-        }) => {
-            let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("magi"));
-            let mut cfg = magi_gateway::Config::defaults(bin);
-            if no_http {
-                cfg.bind = None;
-            } else if let Some(addr) = bind {
-                cfg.bind = Some(addr);
-            }
-            if no_unix {
-                cfg.unix = None;
-            } else if let Some(path) = unix {
-                cfg.unix = Some(path);
-            }
-            if let Some(path) = token_file {
-                cfg.token_file = path;
-            }
-            cfg.allow_origins = allow_origin;
-            magi_gateway::serve(cfg).await?;
-            Ok(())
-        }
+        }) => client::run_serve(bind, no_http, unix, no_unix, token_file, allow_origin).await,
         Some(Command::Acp) => acp::stdio().await,
         // Bare, the library as source, because that is what a person redirecting it into a file
         // wants; framed when an encoding is named, with the source as the single value.
@@ -423,135 +442,145 @@ async fn run(cli: Cli, opening: Option<opening::Opening>) -> Result<()> {
             harness.serve(listener).await?;
             Ok(())
         }
-        // Journalled like any other session, so a `-p` answer is resumable.
-        None if cli.print => {
-            let Some(prompt) = cli.prompt else {
-                anyhow::bail!("`-p` needs a prompt: magi -p \"…\"");
-            };
-            let Some(opening) = opening else {
-                anyhow::bail!("a session's prologue did not run before the runtime");
-            };
-            let loaded = opening.loaded;
-            // Held for the run, so its socket is up while the turn is.
-            let _layer = opening.started;
-            let environ = inherited(loaded.as_ref(), &opening.named);
-            // Named in the prologue, because melchior publishes it there — see [`opening`].
-            let key = opening.key;
-            let socket = opening.socket;
-            // Reaped even when it will not serve: `start` refuses after convening balthasar.
-            let _phase = match host::start(
-                &socket,
-                resuming(cli.resume, cli.resume_run.clone()),
-                &cwd,
-                loaded.as_ref(),
-                &environ,
-                host::Named {
-                    key: &key,
-                    run: opening.run.as_deref(),
-                    agent: opening.agent.as_deref(),
-                    load: opening.load.as_deref(),
-                    profile: cli.profile.as_deref(),
-                    unattended: magi_host::catalog::Unattended::Deny,
-                },
-            )
-            .await
-            {
-                Ok(phase) => phase,
-                Err(why) => {
-                    balthasar::stop();
-                    return Err(why);
-                }
-            };
-            let reader = attachments::Reader::of(
-                loaded
-                    .as_ref()
-                    .map(crate::config::tooling)
-                    .unwrap_or_default(),
-            );
-            let outcome = print::run(&socket, prompt, &reader).await;
-            // Before the socket goes: the turn's own flush runs on a task this exit can outrun.
-            magi_host::drain().await;
-            balthasar::stop();
-            host::done(&socket);
-            let outcome = outcome?;
-            print::report(&outcome);
-            if outcome.failed() {
-                return Err(ReportedFailure.into());
-            }
-            Ok(())
-        }
+        None if cli.print => run_print(cli, opening, &cwd).await,
+        None if headless(&cli) => run_headless(cli, opening, &cwd).await,
         None => {
-            // The configuration, the layer and this session's name, settled before the runtime.
-            let Some(opening) = opening else {
-                anyhow::bail!("a session's prologue did not run before the runtime");
-            };
-            let loaded = opening.loaded;
-            let project = opening.project;
-            let started = opening.started;
-            let environ = inherited(loaded.as_ref(), &opening.named);
-
-            // Named after a key nothing else shares; named after the directory, a second `magi` in
-            // the same place joined the first. Settled in the prologue — see [`opening`].
-            let key = opening.key;
-            let socket = opening.socket;
-            // Reaped even when it will not serve: `start` refuses after convening balthasar.
-            let (phase_watch, spent_watch) = match host::start(
-                &socket,
-                resuming(cli.resume, cli.resume_run.clone()),
-                &cwd,
-                loaded.as_ref(),
-                &environ,
-                host::Named {
-                    key: &key,
-                    run: opening.run.as_deref(),
-                    agent: opening.agent.as_deref(),
-                    load: opening.load.as_deref(),
-                    profile: cli.profile.as_deref(),
-                    unattended: resolve_unattended(&cli)?,
-                },
-            )
-            .await
-            {
-                Ok(phase) => phase,
-                Err(why) => {
-                    balthasar::stop();
-                    return Err(why);
-                }
-            };
-            // The same session either way: bound, announced and recorded before anything looks.
-            let ran = if headless(&cli) {
-                child::run(
-                    &socket,
+            if cli.attach.is_some() || cli.socket.as_deref().is_some_and(std::path::Path::exists) {
+                return client::attach_tui(
+                    &cwd,
+                    cli.attach.as_deref(),
+                    cli.socket.as_deref(),
+                    cli.view_only,
                     cli.prompt,
-                    started,
-                    cli.tied,
-                    phase_watch,
-                    spent_watch,
-                    cli.acp_config,
+                    cli.profile,
                 )
-                .await
-            } else {
-                driver::run(
-                    &socket,
-                    cli.prompt,
-                    loaded,
-                    &project,
-                    started,
-                    driver::Launch {
-                        attach: cli.attach,
-                        view_only: cli.view_only,
-                        profile: cli.profile,
-                    },
-                )
-                .await
+                .await;
+            }
+            let profile = cli.profile.clone();
+            let opts = client::SpawnOptions {
+                socket: cli.socket.as_deref(),
+                resume: cli.resume,
+                resume_run: cli.resume_run.as_deref(),
+                profile: cli.profile.as_deref(),
+                role: cli.role.as_deref(),
+                role_description: cli.role_description.as_deref(),
+                on_unattended: cli.on_unattended.as_deref(),
+                logs: cli.logs.as_deref(),
+                verbose: cli.verbose,
             };
-            // Not on a signal: the session is this process, so only this process ending ends it.
-            magi_host::drain().await;
-            balthasar::stop();
-            host::done(&socket);
-            ran
+            client::launch_tui(&cwd, opts, cli.view_only, cli.prompt, profile).await
         }
     }
+}
+
+async fn run_print(
+    cli: Cli,
+    opening: Option<opening::Opening>,
+    cwd: &std::path::Path,
+) -> Result<()> {
+    let Some(prompt) = cli.prompt else {
+        anyhow::bail!("`-p` needs a prompt: magi -p \"…\"");
+    };
+    let Some(opening) = opening else {
+        anyhow::bail!("a session's prologue did not run before the runtime");
+    };
+    let loaded = opening.loaded;
+    let _layer = opening.started;
+    let environ = inherited(loaded.as_ref(), &opening.named);
+    let key = opening.key;
+    let socket = opening.socket;
+    let _phase = match host::start(
+        &socket,
+        resuming(cli.resume, cli.resume_run.clone()),
+        cwd,
+        loaded.as_ref(),
+        &environ,
+        host::Named {
+            key: &key,
+            run: opening.run.as_deref(),
+            agent: opening.agent.as_deref(),
+            load: opening.load.as_deref(),
+            profile: cli.profile.as_deref(),
+            unattended: magi_host::catalog::Unattended::Deny,
+        },
+    )
+    .await
+    {
+        Ok(phase) => phase,
+        Err(why) => {
+            balthasar::stop();
+            return Err(why);
+        }
+    };
+    let reader = attachments::Reader::of(
+        loaded
+            .as_ref()
+            .map(crate::config::tooling)
+            .unwrap_or_default(),
+    );
+    let outcome = print::run(&socket, prompt, &reader).await;
+    magi_host::drain().await;
+    balthasar::stop();
+    host::done(&socket);
+    let outcome = outcome?;
+    print::report(&outcome);
+    if outcome.failed() {
+        return Err(ReportedFailure.into());
+    }
+    Ok(())
+}
+
+async fn run_headless(
+    cli: Cli,
+    opening: Option<opening::Opening>,
+    cwd: &std::path::Path,
+) -> Result<()> {
+    let Some(opening) = opening else {
+        anyhow::bail!("a session's prologue did not run before the runtime");
+    };
+    let loaded = opening.loaded;
+    let started = opening.started;
+    let environ = inherited(loaded.as_ref(), &opening.named);
+    let key = opening.key;
+    let socket = opening.socket;
+    let (phase_watch, spent_watch) = match host::start(
+        &socket,
+        resuming(cli.resume, cli.resume_run.clone()),
+        cwd,
+        loaded.as_ref(),
+        &environ,
+        host::Named {
+            key: &key,
+            run: opening.run.as_deref(),
+            agent: opening.agent.as_deref(),
+            load: opening.load.as_deref(),
+            profile: cli.profile.as_deref(),
+            unattended: resolve_unattended(&cli)?,
+        },
+    )
+    .await
+    {
+        Ok(phase) => phase,
+        Err(why) => {
+            balthasar::stop();
+            return Err(why);
+        }
+    };
+    let ran = child::run(
+        &socket,
+        cli.prompt,
+        started,
+        cli.tied,
+        phase_watch,
+        spent_watch,
+        cli.acp_config,
+        cli.detached,
+    )
+    .await;
+    magi_host::drain().await;
+    balthasar::stop();
+    host::done(&socket);
+    ran
 }
 
 /// Everything this session starts inherits this, under melchior's own names for the variables.
@@ -598,7 +627,7 @@ fn resolve_unattended(cli: &Cli) -> Result<magi_host::catalog::Unattended> {
             anyhow::anyhow!("unknown --on-unattended {raw:?}; use judge, park, or deny")
         });
     }
-    Ok(if cli.headless && cli.tied.is_none() {
+    Ok(if cli.tied.is_none() {
         magi_host::catalog::Unattended::JudgeThenPark
     } else {
         magi_host::catalog::Unattended::Deny
@@ -643,77 +672,8 @@ fn talk(loaded: Option<&crate::config::Loaded>) -> Option<&str> {
 
 /// Which lone words are verbs and which are prompts.
 #[cfg(test)]
-mod naming {
-    use super::{Cli, unknown_verb, verb_shaped};
-    use clap::Parser;
-
-    fn asked(args: &[&str]) -> Option<String> {
-        let mut line = vec!["magi"];
-        line.extend_from_slice(args);
-        let cli = Cli::try_parse_from(line).expect("parses");
-        unknown_verb(&cli).map(str::to_owned)
-    }
-
-    #[test]
-    fn a_bare_verb_shaped_word_is_a_verb() {
-        assert_eq!(asked(&["no-such-verb"]).as_deref(), Some("no-such-verb"));
-    }
-
-    /// The probe a sibling makes must not start a session, and must not cost a turn.
-    #[test]
-    fn the_encoding_flags_do_not_make_it_a_prompt() {
-        assert_eq!(asked(&["nope", "--json"]).as_deref(), Some("nope"));
-        assert_eq!(asked(&["nope", "--cbor"]).as_deref(), Some("nope"));
-    }
-
-    /// `-p` opens a session of its own, so pointing it at another agent is refused, not ignored.
-    #[test]
-    fn attach_and_print_do_not_go_together() {
-        assert!(Cli::try_parse_from(["magi", "--attach", "psi", "-p", "hi"]).is_err());
-        assert!(Cli::try_parse_from(["magi", "--attach", "psi"]).is_ok());
-    }
-
-    #[test]
-    fn a_named_run_is_resumed_over_the_newest() {
-        assert_eq!(super::resuming(false, None), None);
-        assert_eq!(super::resuming(true, None), Some(None));
-        let named = Some("delta-rho-1".to_owned());
-        assert_eq!(super::resuming(true, named.clone()), Some(named));
-    }
-
-    #[test]
-    fn a_sentence_is_a_prompt() {
-        assert_eq!(asked(&["fix the bug"]), None);
-        assert_eq!(asked(&["Refactor"]), None, "a capital is prose");
-        assert_eq!(asked(&["why?"]), None, "punctuation is prose");
-    }
-
-    /// `-p` says outright that the word is a prompt, and is the way to send a verb-shaped one.
-    #[test]
-    fn naming_a_prompt_keeps_it_a_prompt() {
-        assert_eq!(asked(&["-p", "refactor"]), None);
-    }
-
-    /// Anything that shapes a session was typed by a person who meant a session.
-    #[test]
-    fn a_word_beside_a_session_flag_is_a_prompt() {
-        assert_eq!(asked(&["-r", "continue"]), None);
-        assert_eq!(asked(&["--role", "scout", "look"]), None);
-        assert_eq!(asked(&["--headless", "go"]), None);
-    }
-
-    #[test]
-    fn nothing_at_all_is_a_session_rather_than_a_verb() {
-        assert_eq!(asked(&[]), None);
-    }
-
-    #[test]
-    fn a_verb_is_lowercase_with_single_inner_hyphens() {
-        assert!(verb_shaped("verbs") && verb_shaped("fake-host") && verb_shaped("sha256"));
-        assert!(!verb_shaped("-lead") && !verb_shaped("trail-"));
-        assert!(!verb_shaped("two--hyphens") && !verb_shaped("has space"));
-    }
-}
+#[path = "naming_tests.rs"]
+mod naming;
 
 /// What a session hands its children, and what it must keep for itself.
 #[cfg(test)]

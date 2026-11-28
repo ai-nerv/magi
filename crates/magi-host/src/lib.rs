@@ -523,7 +523,8 @@ async fn serve_prepared(
     }
 }
 
-mod meta;
+pub mod meta;
+pub use meta::{set_peers, set_siblings};
 mod refreshing;
 mod serving;
 use serving::{Served, connection, controller_key};

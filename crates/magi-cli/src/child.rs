@@ -26,6 +26,7 @@ const FROM_END: Cursor = Cursor(u64::MAX);
 
 /// Serve this session until somebody stops it or the session that forked it goes. `parent` is the
 /// pid on `--tied`, `None` for a root; dropping `started` tells melchior the session is over.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     socket: &Path,
     prompt: Option<String>,
@@ -34,10 +35,16 @@ pub async fn run(
     phase: watch::Receiver<AgentStatus>,
     spent: watch::Receiver<Vec<(String, magi_proto::Usage)>>,
     owned: bool,
+    detached: bool,
 ) -> Result<()> {
     let mut layer = started.map(|(layer, _at)| layer);
+    magi_host::set_siblings(
+        layer.as_mut().is_some_and(crate::melchior::Melchior::alive),
+        crate::balthasar::alive(),
+    );
     // Said once, because a session with no terminal has no other way to say what it is called.
     if !owned
+        && !detached
         && let Some(named) = layer.as_ref().map(|layer| layer.named.as_str())
         && !named.is_empty()
     {
@@ -53,7 +60,7 @@ pub async fn run(
             eprintln!("magi: this session could not be given its prompt: {why}");
         }
     }
-    park(socket, &mut layer, parent, phase, spent, owned).await?;
+    park(socket, &mut layer, parent, phase, spent, owned, detached).await?;
     Ok(())
 }
 
@@ -107,6 +114,7 @@ async fn park(
     mut phase: watch::Receiver<AgentStatus>,
     spent: watch::Receiver<Vec<(String, magi_proto::Usage)>>,
     owned: bool,
+    detached: bool,
 ) -> Result<()> {
     let mut heard = layer
         .as_mut()
@@ -121,7 +129,7 @@ async fn park(
     let mut arrivals: Vec<UiCommand> = Vec::new();
     let watching = parent.map(|pid| (pid, started_at(pid)));
     let mut looking = watching.as_ref().map(|_| tokio::time::interval(LOOK));
-    let mut ended = match ending::signal() {
+    let mut ended = match ending::signal(detached) {
         Ok(ended) => ended,
         Err(why) if owned => return Err(why.into()),
         Err(_) => Box::pin(std::future::pending()),
@@ -188,6 +196,25 @@ async fn park(
                     arrivals.push(UiCommand::Arrived { who, kin, sort, text });
                     hand_over(socket, phase_now, &mut arrivals).await;
                 }
+                Some(crate::melchior::Heard::Around { agents, names }) => {
+                    let peers = crate::melchior::peers(agents, names);
+                    let encoded = peers
+                        .into_iter()
+                        .filter_map(|p| serde_json::to_value(p).ok())
+                        .collect();
+                    magi_host::set_peers(encoded);
+                }
+                Some(crate::melchior::Heard::Adopted { by, handover }) => {
+                    magi_model::noted!("adopted by {by}");
+                    let grants = handover
+                        .as_deref()
+                        .and_then(|said| serde_json::from_str(said).ok())
+                        .unwrap_or_default();
+                    tell(socket, UiCommand::TakeGrants { grants }).await;
+                }
+                Some(crate::melchior::Heard::Asked { id, who, why }) => {
+                    magi_model::noted!("adoption requested by {who} ({id}): {why}");
+                }
                 Some(_) => {}
             },
             // The host's status changed. Report it, and when a turn has just ended take up anything
@@ -206,6 +233,10 @@ async fn park(
             }
             // Keeps the working timer moving, and catches a wake deferred by the cooldown.
             _ = beat.tick() => {
+                magi_host::set_siblings(
+                    layer.as_mut().is_some_and(crate::melchior::Melchior::alive),
+                    crate::balthasar::alive(),
+                );
                 if let Some(since) = working_since {
                     announce(layer, Phase::Working, since.elapsed().as_secs(), &children, &pending_wake, &spent);
                 }
@@ -653,6 +684,7 @@ mod tests {
                 watch::channel(AgentStatus::Idle).1,
                 watch::channel(Vec::new()).1,
                 false,
+                false,
             ),
         )
         .await;
@@ -678,6 +710,7 @@ mod tests {
                 Some(pid),
                 watch::channel(AgentStatus::Idle).1,
                 watch::channel(Vec::new()).1,
+                false,
                 false,
             ),
         )
