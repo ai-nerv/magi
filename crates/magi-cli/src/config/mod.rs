@@ -409,6 +409,8 @@ pub fn catalog_with_profile(
     }
     let mut catalog = magi_host::catalog::Catalog {
         scripts: loaded.config.scripts.clone(),
+        commands: loaded.config.commands.clone(),
+        unattended: magi_host::catalog::Unattended::Deny,
         mind: mind(loaded),
         memory: memory(loaded),
         tooling,

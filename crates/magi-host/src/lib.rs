@@ -430,6 +430,10 @@ async fn serve_prepared(
             .knowing(Arc::clone(&knows) as Arc<dyn magi_tools::holding::Answers>),
         )
     };
+    let park = matches!(
+        catalog.unattended,
+        catalog::Unattended::Park | catalog::Unattended::JudgeThenPark
+    );
     let asker = Arc::new(
         crate::asking::Asker::serving(
             Arc::clone(&session),
@@ -438,6 +442,7 @@ async fn serve_prepared(
                 .environ
                 .get("MAGI_PARENT_HOST_SOCKET")
                 .map(Into::into),
+            park,
         )
         .await,
     );
@@ -447,7 +452,7 @@ async fn serve_prepared(
         Arc::clone(&knows) as Arc<dyn magi_tools::holding::Answers>,
         Arc::clone(&holding),
     );
-    let person = guard(person, judge_asks, &catalog, &session).await;
+    let person = guard(person, judge_asks, &catalog, &session, Arc::clone(&pending)).await;
     let worker = Arc::new(tokio::sync::RwLock::new(
         backend
             .map(|backend| {
@@ -518,6 +523,7 @@ async fn serve_prepared(
     }
 }
 
+mod meta;
 mod refreshing;
 mod serving;
 use serving::{Served, connection, controller_key};
@@ -566,6 +572,7 @@ async fn guard(
     asking: tokio::sync::mpsc::UnboundedSender<crate::knowing::Wondering>,
     catalog: &crate::catalog::Catalog,
     session: &tokio::sync::Mutex<crate::session::Session>,
+    pending: Arc<crate::asking::Pending>,
 ) -> crate::asking::Person {
     let initial_mode = catalog
         .active_profile_ref()
@@ -580,7 +587,7 @@ async fn guard(
         held.judging = judging::described_by(catalog, &standing);
         held.publisher()
     };
-    person.approver = Arc::new(judging::Judged::new(
+    let mut judged = judging::Judged::new(
         Arc::clone(&person.approver),
         Arc::new(judging::Helper::new(asking, &catalog.cwd)),
         Arc::clone(&standing),
@@ -592,7 +599,11 @@ async fn guard(
                 text,
             });
         }),
-    ));
+    );
+    if catalog.unattended == catalog::Unattended::JudgeThenPark {
+        judged = judged.judge_unattended(Arc::new(move || !pending.has_approver()));
+    }
+    person.approver = Arc::new(judged);
     person.standing = standing;
     person
 }

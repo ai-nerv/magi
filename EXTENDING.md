@@ -331,3 +331,25 @@ Stable at surface 1:
 
 Not stable, and will change without the number moving: anything not named above, the exact wording
 of a description, and the contents of the shipped configuration.
+
+## 8. Headless sessions and `magi serve`
+
+Standalone headless sessions (`magi --headless`) default to `--on-unattended judge` (consult the
+configured second-model judge when no approving UI is attached, falling back to parking
+`PermissionAsked` in `Pending` until a UI attaches and answers). Pass `--on-unattended park` to
+always hold approvals for a UI, or `--on-unattended deny` to refuse immediately.
+
+Run `magi serve` to expose all live sessions (headless and TUI) to external UIs such as a Web UI,
+Quickshell (Wayland/QML), or scripts over two local transports simultaneously:
+
+- **HTTP/1.1 + WebSocket JSON** (`--bind 127.0.0.1:7780`, Bearer token auto-generated in
+  `$XDG_RUNTIME_DIR/magi/gateway.token` mode `0600`, `--allow-origin` for extra CORS origins):
+  - `GET /v1/health`
+  - `GET /v1/sessions`, `POST /v1/sessions`, `GET /v1/sessions/:id`, `DELETE /v1/sessions/:id`
+  - `POST /v1/sessions/:id/command`, `GET /v1/sessions/:id/files?q=...`, `GET /v1/sessions/:id/history`
+  - `WS /v1/sessions/:id/stream?from_cursor=0&watch=false&draws=false` (1:1 `UiCommand` ↔ `HarnessEvent` JSON)
+  - `WS /v1/events?deltas=false` (global multiplexed feed across all running sessions)
+- **Unix socket NDJSON** (`--unix $XDG_RUNTIME_DIR/magi/gateway.sock`, `SO_PEERCRED` same-user auth):
+  - Line-delimited JSON commands (`{"req":1,"command":"..."}`): `ping`, `list_sessions`, `inspect`,
+    `spawn_session`, `stop_session`, `send` (`body: <UiCommand>`), `subscribe_all`, and bidirectional
+    `attach`.

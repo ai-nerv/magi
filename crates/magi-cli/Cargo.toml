@@ -20,6 +20,7 @@ magi-proto.workspace = true
 magi-host.workspace = true
 magi-lua.workspace = true
 magi-tools.workspace = true
+magi-gateway.workspace = true
 magi-testkit.workspace = true
 magi-tui.workspace = true
 clap.workspace = true

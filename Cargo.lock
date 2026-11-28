@@ -920,6 +920,7 @@ dependencies = [
  "clap",
  "crossterm",
  "image",
+ "magi-gateway",
  "magi-host",
  "magi-ipc",
  "magi-journal",
@@ -943,6 +944,22 @@ version = "0.8.5"
 dependencies = [
  "magi-model",
  "serde_json",
+]
+
+[[package]]
+name = "magi-gateway"
+version = "0.8.5"
+dependencies = [
+ "base64 0.22.1",
+ "magi-host",
+ "magi-ipc",
+ "magi-model",
+ "magi-proto",
+ "rustix",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
 ]
 
 [[package]]

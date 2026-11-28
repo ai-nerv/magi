@@ -11,6 +11,7 @@ members = [
   "crates/magi-core",
   "crates/magi-testkit",
   "crates/magi-tools",
+  "crates/magi-gateway",
 ]
 resolver = "3"
 
@@ -52,6 +53,7 @@ magi-proto = { path = "crates/magi-proto" }
 magi-testkit = { path = "crates/magi-testkit" }
 magi-tools = { path = "crates/magi-tools" }
 magi-tui = { path = "crates/magi-tui" }
+magi-gateway = { path = "crates/magi-gateway" }
 
 anyhow = "1.0"
 base64 = "0.22"

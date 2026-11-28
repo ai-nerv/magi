@@ -50,6 +50,7 @@ fn withdrawn() -> bool {
 /// [`Decision`] and a general question as the id of a chosen option.
 #[derive(Default)]
 pub struct Pending {
+    approvers: std::sync::atomic::AtomicUsize,
     forwarding: std::sync::atomic::AtomicUsize,
     waiting: Mutex<HashMap<ToolCallId, std::sync::mpsc::Sender<Decision>>>,
     choosing: Mutex<HashMap<ToolCallId, std::sync::mpsc::Sender<String>>>,
@@ -58,7 +59,41 @@ pub struct Pending {
     asked: Mutex<Vec<(ToolCallId, HarnessEvent)>>,
 }
 
+/// Counts one controlling client able to answer permissions; decrements when it disconnects.
+pub struct Approving<'a> {
+    pending: &'a Pending,
+    active: bool,
+}
+
+impl<'a> Approving<'a> {
+    #[must_use]
+    pub fn attach(pending: &'a Pending, active: bool) -> Self {
+        if active {
+            pending.approvers.fetch_add(1, Ordering::AcqRel);
+        }
+        Self { pending, active }
+    }
+}
+
+impl Drop for Approving<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.pending.approvers.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 impl Pending {
+    #[must_use]
+    pub fn approvers(&self) -> usize {
+        self.approvers.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn has_approver(&self) -> bool {
+        self.approvers() > 0
+    }
+
     pub fn counts(&self) -> (usize, usize) {
         let mut approvals = self.forwarding.load(std::sync::atomic::Ordering::Relaxed);
         let mut questions = 0;
@@ -180,6 +215,7 @@ pub struct Asker {
     publish: Box<dyn Fn(HarnessEvent) + Send + Sync>,
     cursor: Box<dyn Fn() -> Cursor + Send + Sync>,
     attached: Box<dyn Fn() -> bool + Send + Sync>,
+    park_unattended: bool,
     next: std::sync::atomic::AtomicU64,
     parent: Option<std::path::PathBuf>,
     stopped: Box<dyn Fn() -> bool + Send + Sync>,
@@ -190,17 +226,19 @@ impl Asker {
         session: Arc<tokio::sync::Mutex<crate::session::Session>>,
         pending: Arc<Pending>,
         parent: Option<std::path::PathBuf>,
+        park_unattended: bool,
     ) -> Self {
         let events = session.lock().await.publisher();
-        let watched = events.clone();
+        let watched = Arc::clone(&pending);
         Self::new(
             pending,
             Box::new(move |event| {
                 let _ = events.send(event);
             }),
             Box::new(|| Cursor::ZERO),
-            Box::new(move || watched.receiver_count() > 0),
+            Box::new(move || watched.has_approver()),
         )
+        .parking(park_unattended)
         .forwarded(parent)
         .cancellable(Box::new(move || {
             session
@@ -222,10 +260,17 @@ impl Asker {
             publish,
             cursor,
             attached,
+            park_unattended: false,
             next: std::sync::atomic::AtomicU64::new(0),
             parent: None,
             stopped: Box::new(|| false),
         }
+    }
+
+    #[must_use]
+    pub fn parking(mut self, park: bool) -> Self {
+        self.park_unattended = park;
+        self
     }
 
     pub fn forwarded(mut self, parent: Option<std::path::PathBuf>) -> Self {
@@ -275,7 +320,7 @@ impl Asker {
     ) -> Decision {
         use crate::events::PermissionOutcome;
         let mut trace = observing::Trace::new();
-        if !(self.attached)() {
+        if !(self.attached)() && !self.park_unattended {
             trace.finish(PermissionOutcome::Unavailable);
             return Decision::Deny;
         }
@@ -349,7 +394,7 @@ impl Drop for Forwarding<'_> {
 
 impl magi_tools::question::Asks for Asker {
     fn ask(&self, tool: &str, ask: &magi_proto::tooling::Ask) -> Option<String> {
-        if self.halted() || !(self.attached)() {
+        if self.halted() || (!(self.attached)() && !self.park_unattended) {
             // Nobody is looking, so nobody can answer; choosing on their behalf is what this prevents.
             return None;
         }
@@ -568,6 +613,36 @@ mod tests {
             seen.lock().expect("lock").is_empty(),
             "and it is not published"
         );
+    }
+
+    #[test]
+    fn unattended_parking_publishes_and_waits_for_late_approver() {
+        let (pending, asker, seen) = asker(false);
+        let asker = asker.parking(true);
+        let answering = {
+            let pending = Arc::clone(&pending);
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    if let Some(HarnessEvent::PermissionAsked { id, .. }) =
+                        pending.open().into_iter().next()
+                    {
+                        pending.answer(
+                            &id,
+                            Decision::Allow {
+                                scope: magi_proto::permit::Scope::Once,
+                                lifetime: magi_proto::permit::Lifetime::Session,
+                            },
+                        );
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let decision = asker.ask("read", &read());
+        assert!(matches!(decision, Decision::Allow { .. }));
+        assert_eq!(seen.lock().expect("lock").len(), 1);
+        let _ = answering.join();
     }
 
     #[test]

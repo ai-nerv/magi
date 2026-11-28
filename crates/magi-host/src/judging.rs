@@ -161,6 +161,7 @@ pub struct Judged {
     /// Why each action was last refused, for [`magi_tools::approve::Approver::why`].
     refused: Mutex<std::collections::BTreeMap<String, String>>,
     notice: Box<dyn Fn(String) + Send + Sync>,
+    unattended_judge: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Judged {
@@ -181,7 +182,14 @@ impl Judged {
             root: root.display().to_string(),
             refused: Mutex::new(std::collections::BTreeMap::new()),
             notice,
+            unattended_judge: None,
         }
+    }
+
+    #[must_use]
+    pub fn judge_unattended(mut self, predicate: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.unattended_judge = Some(predicate);
+        self
     }
 
     fn once() -> Decision {
@@ -346,6 +354,9 @@ impl magi_tools::approve::Approver for Judged {
             // The person decides, with the second model's view beside the question when there is
             // one: a long command is read for them, not decided for them.
             mode @ (Mode::Ask | Mode::Edits) => {
+                if self.unattended_judge.as_ref().is_some_and(|f| f()) {
+                    return self.automatically(tool, action);
+                }
                 let advice = self.judge.judge(tool, action);
                 observing::delegated(if mode == Mode::Ask { DelegationReason::AskMode } else { DelegationReason::EditsMode }, self.person.ask_advised(tool, action, advice.as_ref()))
             }

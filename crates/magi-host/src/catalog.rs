@@ -113,10 +113,44 @@ pub struct Helpers {
 /// blocking, beside the turn or after it, so the per-prompt cap holds for all of them.
 pub type Spend = std::sync::Arc<std::sync::atomic::AtomicU64>;
 
+/// What an unattended session (no approving controller attached) does on a gated tool action.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Unattended {
+    #[default]
+    Deny,
+    Park,
+    JudgeThenPark,
+}
+
+impl Unattended {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Park => "park",
+            Self::JudgeThenPark => "judge",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "deny" => Some(Self::Deny),
+            "park" => Some(Self::Park),
+            "judge" | "auto" => Some(Self::JudgeThenPark),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Catalog {
     /// Config/init scripts that registered runtime hooks or inline commands.
     pub scripts: Vec<(String, String)>,
+    /// Inline Lua `/commands` metadata `(name, description)` registered in config/plugins.
+    pub commands: Vec<(String, String)>,
+    /// Approval policy when no controlling UI is attached (`--headless`).
+    pub unattended: Unattended,
     /// Tool descriptions, as `(name, source)`.
     pub tools: Vec<(String, String)>,
     /// The family's client libraries, as `(name, source)`.
@@ -195,6 +229,8 @@ impl Catalog {
     pub fn empty() -> Self {
         Self {
             scripts: Vec::new(),
+            commands: Vec::new(),
+            unattended: Unattended::Deny,
             tools: Vec::new(),
             clients: Vec::new(),
             tooling: magi_tools::supplier::Tooling::default(),

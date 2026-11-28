@@ -73,6 +73,10 @@ struct Cli {
     #[arg(long)]
     headless: bool,
 
+    /// Unattended approval policy for headless sessions: `judge` (default), `park`, or `deny`.
+    #[arg(long, value_name = "POLICY")]
+    on_unattended: Option<String>,
+
     /// Which process this session must not outlive. `magi fork` sets it; implies `--headless`.
     #[arg(long, hide = true, value_name = "PID")]
     tied: Option<u32>,
@@ -124,6 +128,27 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve the multi-transport headless gateway (HTTP/WebSocket JSON + Unix NDJSON).
+    Serve {
+        /// TCP address for HTTP/WebSocket API (default `127.0.0.1:7780`).
+        #[arg(long, value_name = "ADDR")]
+        bind: Option<std::net::SocketAddr>,
+        /// Disable the HTTP/WebSocket TCP listener.
+        #[arg(long)]
+        no_http: bool,
+        /// Path for the Unix socket NDJSON listener (default `$XDG_RUNTIME_DIR/magi/gateway.sock`).
+        #[arg(long, value_name = "PATH")]
+        unix: Option<PathBuf>,
+        /// Disable the Unix socket NDJSON listener.
+        #[arg(long)]
+        no_unix: bool,
+        /// Path to the `0600` bearer token file (auto-generated if absent).
+        #[arg(long, value_name = "PATH")]
+        token_file: Option<PathBuf>,
+        /// Extra allowed CORS/WebSocket `Origin` headers (repeatable; localhost allowed by default).
+        #[arg(long = "allow-origin", value_name = "ORIGIN")]
+        allow_origin: Vec<String>,
+    },
     /// Serve the experimental ACP transport over stdio pipes.
     #[command(hide = true)]
     Acp,
@@ -312,6 +337,33 @@ async fn run(cli: Cli, opening: Option<opening::Opening>) -> Result<()> {
         .unwrap_or_else(|| magi_ipc::socket_for(&cwd));
 
     match cli.command {
+        Some(Command::Serve {
+            bind,
+            no_http,
+            unix,
+            no_unix,
+            token_file,
+            allow_origin,
+        }) => {
+            let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("magi"));
+            let mut cfg = magi_gateway::Config::defaults(bin);
+            if no_http {
+                cfg.bind = None;
+            } else if let Some(addr) = bind {
+                cfg.bind = Some(addr);
+            }
+            if no_unix {
+                cfg.unix = None;
+            } else if let Some(path) = unix {
+                cfg.unix = Some(path);
+            }
+            if let Some(path) = token_file {
+                cfg.token_file = path;
+            }
+            cfg.allow_origins = allow_origin;
+            magi_gateway::serve(cfg).await?;
+            Ok(())
+        }
         Some(Command::Acp) => acp::stdio().await,
         // Bare, the library as source, because that is what a person redirecting it into a file
         // wants; framed when an encoding is named, with the source as the single value.
@@ -399,6 +451,7 @@ async fn run(cli: Cli, opening: Option<opening::Opening>) -> Result<()> {
                     agent: opening.agent.as_deref(),
                     load: opening.load.as_deref(),
                     profile: cli.profile.as_deref(),
+                    unattended: magi_host::catalog::Unattended::Deny,
                 },
             )
             .await
@@ -454,6 +507,7 @@ async fn run(cli: Cli, opening: Option<opening::Opening>) -> Result<()> {
                     agent: opening.agent.as_deref(),
                     load: opening.load.as_deref(),
                     profile: cli.profile.as_deref(),
+                    unattended: resolve_unattended(&cli)?,
                 },
             )
             .await
@@ -534,16 +588,21 @@ fn inherited(
     environ
 }
 
-/// The lone word magi was given when it can only have been meant as a verb: a bare token in the
-/// shape of one, with nothing else on the command line.
-///
-/// A probing sibling passes a verb and nothing else, and a verb-shaped word is already the one
-/// thing that cannot be sent as a bare prompt — clap spends that namespace on the subcommands. So
-/// every other case stays a prompt: `-p`, anything naming a session, and any word with a space, a
-/// capital or punctuation in it.
-/// Which run to continue: a named one, else the newest when `--resume` asks, else none.
 fn resuming(resume: bool, run: Option<String>) -> Option<Option<String>> {
     run.map(Some).or(resume.then_some(None))
+}
+
+fn resolve_unattended(cli: &Cli) -> Result<magi_host::catalog::Unattended> {
+    if let Some(raw) = cli.on_unattended.as_deref() {
+        return magi_host::catalog::Unattended::parse(raw).ok_or_else(|| {
+            anyhow::anyhow!("unknown --on-unattended {raw:?}; use judge, park, or deny")
+        });
+    }
+    Ok(if cli.headless && cli.tied.is_none() {
+        magi_host::catalog::Unattended::JudgeThenPark
+    } else {
+        magi_host::catalog::Unattended::Deny
+    })
 }
 
 fn unknown_verb(cli: &Cli) -> Option<&str> {
@@ -553,6 +612,7 @@ fn unknown_verb(cli: &Cli) -> Option<&str> {
         && !cli.resume
         && cli.resume_run.is_none()
         && !cli.headless
+        && cli.on_unattended.is_none()
         && cli.tied.is_none()
         && cli.role.is_none()
         && cli.profile.is_none()

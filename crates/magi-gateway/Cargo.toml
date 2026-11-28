@@ -1,0 +1,24 @@
+[package]
+name = "magi-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Headless multi-transport gateway (HTTP/WebSocket JSON + Unix NDJSON) for magi sessions"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+magi-ipc.workspace = true
+magi-proto.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+magi-host.workspace = true
+magi-model.workspace = true

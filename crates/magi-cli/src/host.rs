@@ -17,6 +17,7 @@ pub struct Named<'a> {
     pub agent: Option<&'a str>,
     pub load: Option<&'a str>,
     pub profile: Option<&'a str>,
+    pub unattended: magi_host::catalog::Unattended,
 }
 
 /// What a headless child reports from: the session's status, and what each model has cost it.
@@ -40,6 +41,7 @@ pub async fn start(
         agent,
         load,
         profile,
+        unattended,
     } = named;
     let required = load.is_some();
     let resume = load.map(|id| Some(id.to_owned())).or(resume);
@@ -145,6 +147,7 @@ pub async fn start(
         }
     };
     let mut backend = crate::config::backend(&catalog);
+    catalog.unattended = unattended;
     let mut environ = environ.clone();
     environ.insert("MAGI_HOST_SOCKET".into(), socket.display().to_string());
     if child && let Ok(parent) = std::env::var("MAGI_PARENT_HOST_SOCKET") {
